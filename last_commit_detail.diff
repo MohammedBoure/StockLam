@@ -1,0 +1,340 @@
+diff --git a/test/test_ui_formatting.py b/test/test_ui_formatting.py
+index 029bba8..baa6ffe 100644
+--- a/test/test_ui_formatting.py
++++ b/test/test_ui_formatting.py
+@@ -1,6 +1,7 @@
+ import unittest
++from decimal import Decimal
+ 
+-from ui.formatting import format_money, format_quantity, quantity_to_int
++from ui.formatting import format_money, format_quantity, quantity_to_int, _to_decimal
+ 
+ 
+ class UIFormattingTests(unittest.TestCase):
+@@ -10,12 +11,18 @@ class UIFormattingTests(unittest.TestCase):
+         self.assertEqual(format_quantity("7.5"), "8")
+ 
+     def test_money_keeps_two_decimals(self):
+-        self.assertEqual(format_money("10"), "10.00")
+-        self.assertEqual(format_money("1234.5", "DA"), "1,234.50 DA")
++        self.assertEqual(format_money("10"), "10,00")
++        self.assertEqual(format_money("1234.5", "DA"), "1 234,50 DA")
++        self.assertEqual(format_money("29950.00"), "29 950,00")
++        self.assertEqual(format_money("100000.23"), "100 000,23")
+ 
+     def test_number_parsing_accepts_decimal_and_thousand_commas(self):
+         self.assertEqual(quantity_to_int("12,0"), 12)
+-        self.assertEqual(format_money("1,234.50"), "1,234.50")
++        self.assertEqual(format_money("1 234,50"), "1 234,50")
++        self.assertEqual(format_money("1,234.50"), "1 234,50")
++        self.assertEqual(_to_decimal("29 950,00"), Decimal("29950.00"))
++        self.assertEqual(_to_decimal("100 000,23"), Decimal("100000.23"))
++        self.assertEqual(_to_decimal("Total TTC: 29 950,00 DA"), Decimal("29950.00"))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/ui/formatting.py b/ui/formatting.py
+index 734b82c..ccdd36e 100644
+--- a/ui/formatting.py
++++ b/ui/formatting.py
+@@ -1,3 +1,4 @@
++import re
+ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+ 
+ 
+@@ -11,7 +12,22 @@ def _to_decimal(value):
+     if not text or text in {"<NULL>", "None", "nan", "NaN"}:
+         return Decimal("0")
+ 
+-    normalized = text.replace(" ", "").replace("DA", "").replace("DZD", "").replace("€", "").replace("$", "").strip()
++    # Extract numeric pattern if embedded in descriptive text (e.g. 'Total TTC: 29 950,00 DA')
++    match = re.search(r'[-+]?\s*\d[\d\s\xa0\u202f.,]*', text)
++    if match:
++        text = match.group(0)
++
++    normalized = (
++        text.replace(" ", "")
++        .replace("\xa0", "")
++        .replace("\u202f", "")
++        .replace("\t", "")
++        .replace("DA", "")
++        .replace("DZD", "")
++        .replace("€", "")
++        .replace("$", "")
++        .strip()
++    )
+     if "," in normalized and "." in normalized:
+         if normalized.rfind(",") > normalized.rfind("."):
+             normalized = normalized.replace(".", "").replace(",", ".")
+diff --git a/ui/widgets/procurement/avoir/BatchSelectionDialog.py b/ui/widgets/procurement/avoir/BatchSelectionDialog.py
+index b6b1594..e2d9b4f 100644
+--- a/ui/widgets/procurement/avoir/BatchSelectionDialog.py
++++ b/ui/widgets/procurement/avoir/BatchSelectionDialog.py
+@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (
+     QAbstractItemView, QDialog, QDialogButtonBox
+ )
+ from PySide6.QtCore import Qt
++from ui.formatting import _to_decimal, format_money, format_quantity
+ 
+ 
+ 
+@@ -34,10 +35,10 @@ class BatchSelectionDialog(QDialog):
+             self.table.setItem(i, 2, QTableWidgetItem(str(item.get('Expiry_Date') or '---')))
+             
+             qty = item.get('Quantity_Initial') or item.get('Qty_Received') or 0
+-            self.table.setItem(i, 3, QTableWidgetItem(str(qty)))
++            self.table.setItem(i, 3, QTableWidgetItem(format_quantity(qty)))
+             
+-            price = float(item.get('Unit_Price_Received') or item.get('Purchase_Price') or 0)
+-            self.table.setItem(i, 4, QTableWidgetItem(f"{price:.2f}"))
++            price = float(_to_decimal(item.get('Unit_Price_Received') or item.get('Purchase_Price') or 0))
++            self.table.setItem(i, 4, QTableWidgetItem(format_money(price)))
+             
+             self.table.item(i, 0).setData(Qt.UserRole, item)
+             
+diff --git a/ui/widgets/procurement/avoir/CreditNoteForm.py b/ui/widgets/procurement/avoir/CreditNoteForm.py
+index 2071a2e..6db9a34 100644
+--- a/ui/widgets/procurement/avoir/CreditNoteForm.py
++++ b/ui/widgets/procurement/avoir/CreditNoteForm.py
+@@ -1,5 +1,6 @@
+ import logging
+ from datetime import datetime
++from decimal import Decimal
+ from PySide6.QtWidgets import (
+     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox, 
+     QLineEdit, QComboBox, QDateEdit, QDoubleSpinBox, QPushButton, 
+@@ -35,6 +36,7 @@ class CreditNoteForm(QWidget):
+         self.selected_product = None 
+         
+         self.linked_br_id = None  # [NOUVEAU] متغير لتخزين معرف وصل الاستلام المرتبط
++        self.current_total = Decimal("0")
+         
+         self.init_ui()
+         self.load_initial_data()
+@@ -337,7 +339,7 @@ class CreditNoteForm(QWidget):
+         self.lbl_product_name.setText(f"✅ {found['Product_Name']}")
+         
+         lot = found.get('Lot_Number', '')
+-        price = float(found.get('Unit_Price_Received') or found.get('Purchase_Price') or found.get('Unit_Price', 0))
++        price = float(_to_decimal(found.get('Unit_Price_Received') or found.get('Purchase_Price') or found.get('Unit_Price', 0)))
+         
+         raw_expiry = found.get('Expiry_Date')
+         if raw_expiry and str(raw_expiry) != 'None' and str(raw_expiry) != '---':
+@@ -393,8 +395,15 @@ class CreditNoteForm(QWidget):
+             if expiry_txt and expiry_txt != "---":
+                 self.date_expiry.setDate(QDate.fromString(expiry_txt, "yyyy-MM-dd"))
+             
+-            self.spin_qty.setValue(quantity_to_int(self.table.item(row, 4).text().replace(",", "")))
+-            self.spin_price.setValue(float(self.table.item(row, 5).text().replace(",", "")))
++            qty_item = self.table.item(row, 4)
++            raw_qty = qty_item.data(Qt.UserRole) if qty_item else None
++            qty_val = quantity_to_int(raw_qty) if raw_qty is not None else quantity_to_int(qty_item.text() if qty_item else 0)
++            self.spin_qty.setValue(qty_val)
++
++            price_item = self.table.item(row, 5)
++            raw_price = price_item.data(Qt.UserRole) if price_item else None
++            price_val = float(raw_price) if raw_price is not None else float(_to_decimal(price_item.text() if price_item else 0))
++            self.spin_price.setValue(price_val)
+             
+             self.editing_row = row
+             self.btn_add_line.setText("Modifier la ligne")
+@@ -424,7 +433,7 @@ class CreditNoteForm(QWidget):
+ 
+         batch_id = self.selected_product.get('Batch_ID')
+         current_qty = self.selected_product.get('Quantity_Current')
+-        if is_return and batch_id and current_qty is not None and qty > float(current_qty):
++        if is_return and batch_id and current_qty is not None and qty > float(_to_decimal(current_qty)):
+             QMessageBox.warning(
+                 self,
+                 "Stock insuffisant",
+@@ -447,9 +456,18 @@ class CreditNoteForm(QWidget):
+             self.table.item(row, 1).setText(self.selected_product['Product_Name'])
+             self.table.item(row, 2).setText(lot if is_return else "---")
+             self.table.item(row, 3).setText(expiry if is_return else "---")
+-            self.table.item(row, 4).setText(format_quantity(qty))
+-            self.table.item(row, 5).setText(format_money(price))
+-            self.table.item(row, 6).setText(format_money(total_line))
++            
++            item_qty = QTableWidgetItem(format_quantity(qty))
++            item_qty.setData(Qt.UserRole, qty)
++            self.table.setItem(row, 4, item_qty)
++            
++            item_price = QTableWidgetItem(format_money(price))
++            item_price.setData(Qt.UserRole, price)
++            self.table.setItem(row, 5, item_price)
++            
++            item_total = QTableWidgetItem(format_money(total_line))
++            item_total.setData(Qt.UserRole, total_line)
++            self.table.setItem(row, 6, item_total)
+             
+             self.editing_row = None
+             self.btn_add_line.setText("Ajouter")
+@@ -466,9 +484,18 @@ class CreditNoteForm(QWidget):
+             self.table.setItem(row, 1, QTableWidgetItem(self.selected_product['Product_Name']))
+             self.table.setItem(row, 2, QTableWidgetItem(lot if is_return else "---"))
+             self.table.setItem(row, 3, QTableWidgetItem(expiry if is_return else "---"))
+-            self.table.setItem(row, 4, QTableWidgetItem(format_quantity(qty)))
+-            self.table.setItem(row, 5, QTableWidgetItem(format_money(price)))
+-            self.table.setItem(row, 6, QTableWidgetItem(format_money(total_line)))
++            
++            item_qty = QTableWidgetItem(format_quantity(qty))
++            item_qty.setData(Qt.UserRole, qty)
++            self.table.setItem(row, 4, item_qty)
++            
++            item_price = QTableWidgetItem(format_money(price))
++            item_price.setData(Qt.UserRole, price)
++            self.table.setItem(row, 5, item_price)
++            
++            item_total = QTableWidgetItem(format_money(total_line))
++            item_total.setData(Qt.UserRole, total_line)
++            self.table.setItem(row, 6, item_total)
+             
+             btn_del = QPushButton("✖")
+             btn_del.setStyleSheet("color: red; border: none; font-weight: bold;")
+@@ -509,13 +536,19 @@ class CreditNoteForm(QWidget):
+         return -1
+ 
+     def calculate_total(self):
+-        total = 0.0
++        total = Decimal("0")
+         for r in range(self.table.rowCount()):
+             try:
+-                txt = self.table.item(r, 6).text()
+-                total += float(_to_decimal(txt))
++                line_item = self.table.item(r, 6)
++                if line_item:
++                    raw_val = line_item.data(Qt.UserRole)
++                    if raw_val is not None:
++                        total += _to_decimal(raw_val)
++                    else:
++                        total += _to_decimal(line_item.text())
+             except Exception:
+                 pass
++        self.current_total = total
+         self.lbl_total.setText(f"Total TTC: {format_money(total, 'DA')}")
+ 
+     def clear_entry_fields(self, keep_search=False):
+@@ -542,6 +575,7 @@ class CreditNoteForm(QWidget):
+         self.txt_ref.clear()
+         self.linked_br_id = None
+         self.current_edit_id = None
++        self.current_total = Decimal("0")
+         self.editing_row = None
+         self.selected_product = None
+         self.btn_save.setText(" Valider l'Avoir")
+@@ -649,9 +683,18 @@ class CreditNoteForm(QWidget):
+                 self.table.setItem(row, 1, QTableWidgetItem(str(item['Product_Name'])))
+                 self.table.setItem(row, 2, QTableWidgetItem(item.get('Lot_Number') or "---"))
+                 self.table.setItem(row, 3, QTableWidgetItem(str(item.get('Expiry_Date')) if item.get('Expiry_Date') else "---"))
+-                self.table.setItem(row, 4, QTableWidgetItem(format_quantity(item['Qty_Returned'])))
+-                self.table.setItem(row, 5, QTableWidgetItem(format_money(item['Unit_Price'])))
+-                self.table.setItem(row, 6, QTableWidgetItem(format_money(item['Line_Total'])))
++                
++                item_qty = QTableWidgetItem(format_quantity(item['Qty_Returned']))
++                item_qty.setData(Qt.UserRole, item['Qty_Returned'])
++                self.table.setItem(row, 4, item_qty)
++                
++                item_price = QTableWidgetItem(format_money(item['Unit_Price']))
++                item_price.setData(Qt.UserRole, item['Unit_Price'])
++                self.table.setItem(row, 5, item_price)
++                
++                item_total = QTableWidgetItem(format_money(item['Line_Total']))
++                item_total.setData(Qt.UserRole, item['Line_Total'])
++                self.table.setItem(row, 6, item_total)
+                 
+                 btn_del = QPushButton("✖")
+                 btn_del.setStyleSheet("color: red; border: none; font-weight: bold;")
+@@ -681,7 +724,7 @@ class CreditNoteForm(QWidget):
+             QMessageBox.warning(self, "Manquant", "Fournisseur et Reference obligatoires.")
+             return None
+ 
+-        total_ttc = float(_to_decimal(self.lbl_total.text()))
++        total_ttc = float(self.current_total) if hasattr(self, 'current_total') and self.current_total is not None else float(_to_decimal(self.lbl_total.text()))
+         return {
+             'Supplier_ID': supplier_id,
+             'Credit_Note_Ref': ref,
+@@ -703,13 +746,21 @@ class CreditNoteForm(QWidget):
+             item_data = self.table.item(r, 0).data(Qt.UserRole)
+             batch_id = item_data.get('Batch_ID') if item_data else None
+ 
++            qty_item = self.table.item(r, 4)
++            raw_qty = qty_item.data(Qt.UserRole) if qty_item else None
++            qty_val = float(raw_qty) if raw_qty is not None else float(_to_decimal(qty_item.text() if qty_item else 0))
++
++            price_item = self.table.item(r, 5)
++            raw_price = price_item.data(Qt.UserRole) if price_item else None
++            price_val = float(raw_price) if raw_price is not None else float(_to_decimal(price_item.text() if price_item else 0))
++
+             items.append({
+                 'Product_ID': int(self.table.item(r, 0).text()),
+                 'Batch_ID': batch_id,
+                 'Lot_Number': self.table.item(r, 2).text(),
+                 'Expiry_Date': expiry_val,
+-                'Qty_Returned': float(self.table.item(r, 4).text().replace(",", "")),
+-                'Unit_Price': float(self.table.item(r, 5).text().replace(",", ""))
++                'Qty_Returned': qty_val,
++                'Unit_Price': price_val
+             })
+         return items
+ 
+diff --git a/ui/widgets/procurement/avoir/CreditNoteList.py b/ui/widgets/procurement/avoir/CreditNoteList.py
+index ba84c61..d9d1c85 100644
+--- a/ui/widgets/procurement/avoir/CreditNoteList.py
++++ b/ui/widgets/procurement/avoir/CreditNoteList.py
+@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QFont, QBrush, QAction
+ import qtawesome as qta
+ 
+ from database.system_logger import active_user_id
+-from ui.formatting import format_money
++from ui.formatting import format_money, _to_decimal
+ 
+ 
+ 
+@@ -169,7 +169,7 @@ class CreditNoteList(QWidget):
+                 
+                 self.table.setItem(row, 4, QTableWidgetItem(type_display))
+                 
+-                amt = float(note.get('Total_Amount_TTC') or 0)
++                amt = float(_to_decimal(note.get('Total_Amount_TTC') or 0))
+                 amt_item = QTableWidgetItem(format_money(amt, 'DA'))
+                 amt_item.setForeground(QBrush(QColor("#c0392b")))
+                 self.table.setItem(row, 5, amt_item)
+diff --git a/ui/widgets/procurement/avoir/README.md b/ui/widgets/procurement/avoir/README.md
+new file mode 100644
+index 0000000..42cf40f
+--- /dev/null
++++ b/ui/widgets/procurement/avoir/README.md
+@@ -0,0 +1,11 @@
++# Module Avoirs Fournisseurs (`ui/widgets/procurement/avoir`)
++
++Ce dossier contient l'ensemble des composants d'interface utilisateur pour la gestion des avoirs et notes de crédit fournisseurs (retour de marchandise avec ajustement de stock ou correction financière de prix).
++
++## Fichiers et Rôles
++
++- **`CreditNoteTab.py`** : Conteneur principal d'onglets pour le sous-module Avoirs (`CreditNoteTab`), assurant la navigation entre la liste des avoirs enregistrés et le formulaire de saisie.
++- **`CreditNoteList.py`** : Vue tabulaire de consultation et de recherche des avoirs fournisseurs (`CreditNoteList`) avec filtres par date, menu contextuel (modification/suppression) et affichage formaté des montants TTC.
++- **`CreditNoteForm.py`** : Formulaire complet de saisie et de modification d'un avoir fournisseur (`CreditNoteForm`) avec validation d'en-tête, liaison avec un Bon de Réception (BR), recherche de produit/code-barres, gestion des lots/dates de péremption, calcul automatique des montants et persistance immédiate.
++- **`BatchSelectionDialog.py`** : Fenêtre modale de sélection de lot (`BatchSelectionDialog`) affichée lorsqu'un produit à retourner dispose de plusieurs lots/réceptions, permettant à l'utilisateur de choisir le lot exact concerné.
++- **`__init__.py`** : Initialisation du package Python et export des composants principaux (`CreditNoteTab`, `CreditNoteForm`, `CreditNoteList`, `BatchSelectionDialog`).
+diff --git a/ui/widgets/procurement/reception_history_tab.py b/ui/widgets/procurement/reception_history_tab.py
+index 5bf4d98..3b60f7c 100644
+--- a/ui/widgets/procurement/reception_history_tab.py
++++ b/ui/widgets/procurement/reception_history_tab.py
+@@ -23,7 +23,7 @@ except ImportError:
+     HAS_REPORTLAB = False
+ 
+ from .reception_dialog import ReceptionDialog
+-from ui.formatting import format_money
++from ui.formatting import format_money, _to_decimal
+ from ui.widgets.settings.pdf.pdf_stamp import fit_stamp_size_cm, get_active_stamp, SignatureFooter
+ from ui.widgets.settings.local_settings import get_local_settings_store
+ 
+@@ -218,7 +218,7 @@ class ReceptionHistoryTab(QWidget):
+         item = QTableWidgetItem()
+         if is_numeric:
+             try:
+-                val = float(str(text).replace(',', ''))
++                val = float(_to_decimal(text))
+                 item.setData(Qt.EditRole, val)
+             except:
+                 item.setText(str(text))

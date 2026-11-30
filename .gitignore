@@ -24,6 +24,7 @@ dist-ssr
 
 .vscode/*
 !.vscode/extensions.json
+user_session.json
 .idea
 .DS_Store
 *.suo
