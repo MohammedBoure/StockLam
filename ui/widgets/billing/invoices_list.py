@@ -985,7 +985,8 @@ class InvoicesListWidget(QWidget):
             
             grand_total = 0.0
             for item in details_data:
-                is_billable = bool(item.get('Is_Billable', False))
+                is_manual = bool(item.get('Is_Manual')) or (item.get('Batch_ID') is None)
+                is_billable = bool(item.get('Is_Billable', True if is_manual else False))
                 qty = item.get('Qty_Transferred', 0)
                 qty_numeric = float(qty or 0)
                 price = float(item.get('Unit_Price', 0))
@@ -994,9 +995,17 @@ class InvoicesListWidget(QWidget):
 
                 pu_text = format_money(price) if is_billable else "/"
                 obs_text = format_money(line_val) if is_billable else "<font color='red'>Gratuit</font>"
-                lot_info = item.get('Lot_Number', '-')
-                exp_info = str(item.get('Expiry_Date', '-'))[:10]
-                p_info = f"<b>{item.get('Product_Name', '-')}</b><br/><font size=8 color='#555555'>Lot: {lot_info} | Exp: {exp_info}</font>"
+                if is_manual:
+                    manual_desc = escape_xml(str(item.get('Custom_Description') or item.get('Product_Name') or '-'))
+                    note_str = str(item.get('Line_Note') or '').strip()
+                    p_info = f"<b>{manual_desc}</b>"
+                    if note_str:
+                        p_info += f"<br/><font size=8 color='#555555'>{escape_xml(note_str)}</font>"
+                else:
+                    lot_info = escape_xml(str(item.get('Lot_Number', '-')))
+                    exp_info = escape_xml(str(item.get('Expiry_Date', '-'))[:10])
+                    prod_name = escape_xml(str(item.get('Product_Name', '-')))
+                    p_info = f"<b>{prod_name}</b><br/><font size=8 color='#555555'>Lot: {lot_info} | Exp: {exp_info}</font>"
 
                 table_data.append([
                     Paragraph(p_info, styles["Normal"]), 

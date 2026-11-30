@@ -51,7 +51,31 @@ class ExternalTransferManager:
                     cursor.execute("ALTER TABLE External_Transfer_Log ADD COLUMN Ref_Transfer_ID INT UNSIGNED NULL DEFAULT NULL")
                     cursor.execute("ALTER TABLE External_Transfer_Log ADD CONSTRAINT fk_ref_transfer FOREIGN KEY (Ref_Transfer_ID) REFERENCES External_Transfer_Log(Transfer_ID) ON DELETE SET NULL")
                     conn.commit()
-                    
+
+                # Support manual/free-text lines in External_Transfer_Details
+                cursor.execute("SHOW COLUMNS FROM External_Transfer_Details LIKE 'Custom_Description'")
+                if not cursor.fetchone():
+                    logging.info("Adding Custom_Description to External_Transfer_Details...")
+                    cursor.execute("ALTER TABLE External_Transfer_Details ADD COLUMN Custom_Description VARCHAR(255) NULL DEFAULT NULL")
+                    conn.commit()
+
+                cursor.execute("SHOW COLUMNS FROM External_Transfer_Details LIKE 'Is_Manual'")
+                if not cursor.fetchone():
+                    logging.info("Adding Is_Manual to External_Transfer_Details...")
+                    cursor.execute("ALTER TABLE External_Transfer_Details ADD COLUMN Is_Manual TINYINT(1) NOT NULL DEFAULT 0")
+                    conn.commit()
+
+                for nullable_col in ('Product_ID', 'Batch_ID'):
+                    cursor.execute(f"SHOW COLUMNS FROM External_Transfer_Details LIKE '{nullable_col}'")
+                    col_info = cursor.fetchone()
+                    if col_info:
+                        col_type = col_info.get('Type') if isinstance(col_info, dict) else col_info[1]
+                        is_nullable = col_info.get('Null') if isinstance(col_info, dict) else col_info[2]
+                        if str(is_nullable).upper() == 'NO' and col_type:
+                            logging.info(f"Allowing NULL on External_Transfer_Details.{nullable_col}...")
+                            cursor.execute(f"ALTER TABLE External_Transfer_Details MODIFY COLUMN {nullable_col} {col_type} NULL DEFAULT NULL")
+                            conn.commit()
+
                 ExternalTransferManager._transfer_schema_checked = True
         except Exception as e:
             logging.error(f"External transfer schema check error: {e}")
@@ -269,15 +293,19 @@ class ExternalTransferManager:
 
     def get_transfer_details(self, transfer_id: int) -> List[Dict]:
         try:
+            self._ensure_transfer_schema()
             with self.db.get_db_connection() as conn:
                 cursor = conn.cursor(dictionary=True)
                 query = """
-                    SELECT d.*, d.Line_Note, p.Product_Name, p.Is_Billable, -- تمت إضافة هذا الحقل
+                    SELECT d.*, d.Line_Note,
+                        COALESCE(NULLIF(d.Custom_Description, ''), p.Product_Name) AS Product_Name,
+                        COALESCE(p.Is_Billable, 1) AS Is_Billable,
                         b.Lot_Number, b.Expiry_Date, b.Quantity_Current
                     FROM External_Transfer_Details d
-                    JOIN Products_Master p ON d.Product_ID = p.Product_ID
-                    JOIN Inventory_Batches b ON d.Batch_ID = b.Batch_ID
+                    LEFT JOIN Products_Master p ON d.Product_ID = p.Product_ID
+                    LEFT JOIN Inventory_Batches b ON d.Batch_ID = b.Batch_ID
                     WHERE d.Transfer_ID = %s
+                    ORDER BY d.Detail_ID ASC
                 """
                 cursor.execute(query, (transfer_id,))
                 return cursor.fetchall()
@@ -600,6 +628,7 @@ class ExternalTransferManager:
         """حذف الوثيقة وإرجاع المخزون مع تسجيل الحركة في السجل"""
         conn = None
         try:
+            self._ensure_transfer_schema()
             conn = self.db.get_raw_connection()
             conn.start_transaction()
             cursor = conn.cursor(dictionary=True)
@@ -612,10 +641,12 @@ class ExternalTransferManager:
             transfer_type = transfer_row['Transfer_Type'] or 'Outbound'
 
             # 2. جلب السطور لاستعادة المخزون ومعرفة المستخدم
-            cursor.execute("SELECT Product_ID, Batch_ID, Qty_Transferred FROM External_Transfer_Details WHERE Transfer_ID = %s", (transfer_id,))
+            cursor.execute("SELECT Product_ID, Batch_ID, Qty_Transferred, IFNULL(Is_Manual, 0) AS Is_Manual FROM External_Transfer_Details WHERE Transfer_ID = %s", (transfer_id,))
             items = cursor.fetchall()
 
             for item in items:
+                if item.get('Is_Manual') or item.get('Batch_ID') is None:
+                    continue
                 if transfer_type == 'Return':
                     # إلغاء إرجاع: نخصم من المخزون
                     cursor.execute("UPDATE Inventory_Batches SET Quantity_Current = Quantity_Current - %s WHERE Batch_ID = %s",
@@ -650,6 +681,42 @@ class ExternalTransferManager:
         finally:
             if conn: conn.close()
 
+    def _sync_manual_details(self, cursor, transfer_id, old_manual_dict, manual_items):
+        """Persist manual/free-text lines without affecting inventory batches."""
+        kept_detail_ids = {
+            int(item['detail_id'])
+            for item in manual_items
+            if item.get('detail_id') is not None
+        }
+        for old_detail_id in old_manual_dict:
+            if old_detail_id not in kept_detail_ids:
+                cursor.execute("DELETE FROM External_Transfer_Details WHERE Detail_ID = %s", (old_detail_id,))
+
+        manual_total = 0.0
+        for item in manual_items:
+            desc = str(item.get('custom_description') or '').strip()
+            new_qty = float(item.get('qty') or 0)
+            price = float(item.get('price') or 0)
+            line_total = new_qty * price
+            manual_total += line_total
+            note = item.get('note', '')
+            detail_id = item.get('detail_id')
+
+            if detail_id is not None and int(detail_id) in old_manual_dict:
+                cursor.execute("""
+                    UPDATE External_Transfer_Details
+                    SET Custom_Description = %s, Qty_Transferred = %s, Unit_Price = %s,
+                        Line_Total = %s, Line_Note = %s, Is_Manual = 1
+                    WHERE Detail_ID = %s
+                """, (desc, new_qty, price, line_total, note, int(detail_id)))
+            else:
+                cursor.execute("""
+                    INSERT INTO External_Transfer_Details
+                        (Transfer_ID, Product_ID, Batch_ID, Qty_Transferred, Unit_Price, Line_Total, Line_Note, Custom_Description, Is_Manual)
+                    VALUES (%s, NULL, NULL, %s, %s, %s, %s, %s, 1)
+                """, (transfer_id, new_qty, price, line_total, note, desc))
+        return manual_total
+
     def save_and_sync_stock(self, transfer_id, partner_id, new_items, user_id):
         """
         الدالة الذكية لـ BL (Delta Logic):
@@ -657,6 +724,7 @@ class ExternalTransferManager:
         """
         conn = None
         try:
+            self._ensure_transfer_schema()
             conn = self.db.get_raw_connection()
             conn.start_transaction()
             cursor = conn.cursor(dictionary=True)
@@ -668,10 +736,14 @@ class ExternalTransferManager:
 
             # 2. إعداد وتحضير البيانات القديمة
             old_items_dict = {}
+            old_manual_dict = {}
             if transfer_id:
-                cursor.execute("SELECT Detail_ID, Product_ID, Batch_ID, Qty_Transferred, Unit_Price, Line_Note FROM External_Transfer_Details WHERE Transfer_ID = %s", (transfer_id,))
+                cursor.execute("SELECT Detail_ID, Product_ID, Batch_ID, Qty_Transferred, Unit_Price, Line_Note, Custom_Description, IFNULL(Is_Manual, 0) AS Is_Manual FROM External_Transfer_Details WHERE Transfer_ID = %s", (transfer_id,))
                 for row in cursor.fetchall():
-                    old_items_dict[row['Batch_ID']] = row
+                    if row.get('Is_Manual') or row.get('Batch_ID') is None:
+                        old_manual_dict[row['Detail_ID']] = row
+                    else:
+                        old_items_dict[row['Batch_ID']] = row
 
                 # تحديث رأس الوثيقة
                 cursor.execute("UPDATE External_Transfer_Log SET Partner_ID = %s WHERE Transfer_ID = %s", (partner_id, transfer_id))
@@ -679,8 +751,11 @@ class ExternalTransferManager:
                 cursor.execute("INSERT INTO External_Transfer_Log (Partner_ID, Status, Created_By, Transaction_Date) VALUES (%s, 'Draft', %s, NOW())", (partner_id, user_id))
                 transfer_id = cursor.lastrowid
 
+            stock_items = [item for item in new_items if not item.get('is_manual') and item.get('batch_id') is not None]
+            manual_items = [item for item in new_items if item.get('is_manual') or item.get('batch_id') is None]
+
             grand_total = 0.0
-            new_batch_ids = [int(item['batch_id']) for item in new_items]
+            new_batch_ids = [int(item['batch_id']) for item in stock_items]
 
             # 3. معالجة المنتجات التي تم حذفها من الفاتورة المعدلة (إرجاع كلي للمخزن وإعادة تنشيط الباتش)
             for old_batch_id, old_data in old_items_dict.items():
@@ -706,7 +781,7 @@ class ExternalTransferManager:
                     cursor.execute("DELETE FROM External_Transfer_Details WHERE Detail_ID = %s", (old_data['Detail_ID'],))
 
             # 4. معالجة المنتجات الجديدة والمعدلة
-            for item in new_items:
+            for item in stock_items:
                 b_id = int(item['batch_id'])
                 p_id = int(item['product_id'])
                 new_qty = float(item['qty'])
@@ -789,7 +864,11 @@ class ExternalTransferManager:
                         VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """, (transfer_id, p_id, b_id, new_qty, price, line_total, note))
 
+            grand_total += self._sync_manual_details(cursor, transfer_id, old_manual_dict, manual_items)
+
             # 5. إنهاء وإغلاق المعاملة بنجاح
+            grand_total += self._sync_manual_details(cursor, transfer_id, old_manual_dict, manual_items)
+
             cursor.execute("UPDATE External_Transfer_Log SET Status='Completed', Total_Amount=%s, Partner_ID=%s WHERE Transfer_ID=%s", (grand_total, partner_id, transfer_id))
 
             conn.commit()
@@ -948,6 +1027,7 @@ class ExternalTransferManager:
             partner_name = partner_row['Partner_Name'] if partner_row else "Partenaire Inconnu"
 
             old_items_dict = {}
+            old_manual_dict = {}
             if transfer_id:
                 cursor.execute("SELECT Partner_ID, IFNULL(Transfer_Type, 'Outbound') AS Transfer_Type FROM External_Transfer_Log WHERE Transfer_ID = %s", (transfer_id,))
                 header_row = cursor.fetchone()
@@ -958,19 +1038,25 @@ class ExternalTransferManager:
                     conn.rollback()
                     return False, "Le partenaire d'un bon de retour ne peut pas etre change."
 
-                cursor.execute("SELECT Detail_ID, Product_ID, Batch_ID, Qty_Transferred, Unit_Price, Line_Note FROM External_Transfer_Details WHERE Transfer_ID = %s", (transfer_id,))
+                cursor.execute("SELECT Detail_ID, Product_ID, Batch_ID, Qty_Transferred, Unit_Price, Line_Note, Custom_Description, IFNULL(Is_Manual, 0) AS Is_Manual FROM External_Transfer_Details WHERE Transfer_ID = %s", (transfer_id,))
                 for row in cursor.fetchall():
-                    old_items_dict[row['Batch_ID']] = row
+                    if row.get('Is_Manual') or row.get('Batch_ID') is None:
+                        old_manual_dict[row['Detail_ID']] = row
+                    else:
+                        old_items_dict[row['Batch_ID']] = row
 
                 cursor.execute("UPDATE External_Transfer_Log SET Partner_ID = %s, Transfer_Type = 'Return', Ref_Transfer_ID = %s WHERE Transfer_ID = %s", (partner_id, ref_transfer_id, transfer_id))
             else:
                 cursor.execute("INSERT INTO External_Transfer_Log (Partner_ID, Transfer_Type, Status, Created_By, Ref_Transfer_ID, Transaction_Date) VALUES (%s, 'Return', 'Draft', %s, %s, NOW())", (partner_id, user_id, ref_transfer_id))
                 transfer_id = cursor.lastrowid
 
+            stock_items = [item for item in new_items if not item.get('is_manual') and item.get('batch_id') is not None]
+            manual_items = [item for item in new_items if item.get('is_manual') or item.get('batch_id') is None]
+
             grand_total = 0.0
-            new_batch_ids = [int(item['batch_id']) for item in new_items]
+            new_batch_ids = [int(item['batch_id']) for item in stock_items]
             requested_by_batch = {}
-            for item in new_items:
+            for item in stock_items:
                 b_id = int(item['batch_id'])
                 requested_by_batch[b_id] = requested_by_batch.get(b_id, 0.0) + float(item['qty'])
 
@@ -1004,7 +1090,7 @@ class ExternalTransferManager:
                     cursor.execute("DELETE FROM External_Transfer_Details WHERE Detail_ID = %s", (old_data['Detail_ID'],))
 
             # معالجة التحديثات والإضافات الجديدة لوصل الإرجاع
-            for item in new_items:
+            for item in stock_items:
                 b_id = int(item['batch_id'])
                 p_id = int(item['product_id'])
                 new_qty = float(item['qty'])
@@ -1068,6 +1154,8 @@ class ExternalTransferManager:
                         INSERT INTO External_Transfer_Details (Transfer_ID, Product_ID, Batch_ID, Qty_Transferred, Unit_Price, Line_Total, Line_Note)
                         VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """, (transfer_id, p_id, b_id, new_qty, price, line_total, note))
+
+            grand_total += self._sync_manual_details(cursor, transfer_id, old_manual_dict, manual_items)
 
             cursor.execute("UPDATE External_Transfer_Log SET Status='Completed', Total_Amount=%s, Partner_ID=%s WHERE Transfer_ID=%s", (grand_total, partner_id, transfer_id))
 

@@ -144,6 +144,7 @@ class InvoiceEditorWidget(QWidget):
         items_layout = QVBoxLayout(items_group)
 
         # حقل البحث الذكي (تم التغيير إلى BarcodeLineEdit لدعم أجهزة المسح)
+        search_bar_layout = QHBoxLayout()
         self.barcode_input = BarcodeLineEdit()
         self.barcode_input.setObjectName("smart_search")
         self.barcode_input.setPlaceholderText("🔎 Scanner le code-barres ou rechercher par Nom, Lot...")
@@ -158,7 +159,17 @@ class InvoiceEditorWidget(QWidget):
         self.completer.activated.connect(self.on_search_selected)
         self.barcode_input.returnPressed.connect(self.handle_barcode_scan)
 
-        items_layout.addWidget(self.barcode_input)
+        self.btn_add_manual = QPushButton(" + Ligne manuelle")
+        self.btn_add_manual.setIcon(qta.icon("fa5s.pen", color="white"))
+        self.btn_add_manual.setMinimumHeight(42)
+        self.btn_add_manual.setCursor(Qt.PointingHandCursor)
+        self.btn_add_manual.setToolTip("Ajouter une ligne texte libre (hors stock), saisie manuelle ou code-barres")
+        self.btn_add_manual.setStyleSheet("background-color: #2980b9; color: white; font-weight: bold; border-radius: 6px; padding: 0 14px;")
+        self.btn_add_manual.clicked.connect(self.on_add_manual_clicked)
+
+        search_bar_layout.addWidget(self.barcode_input, stretch=1)
+        search_bar_layout.addWidget(self.btn_add_manual)
+        items_layout.addLayout(search_bar_layout)
 
         # الجدول
         self.table = QTableWidget(0, 7)
@@ -261,6 +272,16 @@ class InvoiceEditorWidget(QWidget):
                 self.ref_transfer_id = header.get('Ref_Transfer_ID')
 
             for item in details:
+                if item.get('Is_Manual') or item.get('Batch_ID') is None:
+                    self.add_manual_line_to_invoice(
+                        description=item.get('Custom_Description') or item.get('Product_Name') or '',
+                        initial_qty=int(item.get('Qty_Transferred') or 1),
+                        unit_price=float(item.get('Unit_Price') or 0.0),
+                        note=item.get('Line_Note') or '',
+                        detail_id=item.get('Detail_ID')
+                    )
+                    continue
+
                 batch_data = next((b for b in self.batches_cache if b['Batch_ID'] == item['Batch_ID']), None)
 
                 if batch_data:
@@ -596,11 +617,29 @@ class InvoiceEditorWidget(QWidget):
                 continue
 
             meta = table_item.data(Qt.UserRole)
+            if isinstance(meta, dict) and meta.get('is_manual'):
+                txt_desc = self.table.cellWidget(r, 0)
+                desc_text = txt_desc.text().strip() if txt_desc else ""
+                if not desc_text:
+                    continue
+                items.append({
+                    'is_manual': True,
+                    'detail_id': meta.get('detail_id'),
+                    'product_id': None,
+                    'batch_id': None,
+                    'custom_description': desc_text,
+                    'qty': self.table.cellWidget(r, 2).value(),
+                    'price': self.table.cellWidget(r, 3).value(),
+                    'note': self.table.cellWidget(r, 4).text()
+                })
+                continue
+
             cb_source = self.table.cellWidget(r, 1)
             selected_batch = cb_source.currentData() if cb_source else None
             batch_id = selected_batch['Batch_ID'] if selected_batch else meta['batch_id']
 
             items.append({
+                'is_manual': False,
                 'product_id': meta['id'],
                 'batch_id': batch_id,
                 'qty': self.table.cellWidget(r, 2).value(),
@@ -612,6 +651,8 @@ class InvoiceEditorWidget(QWidget):
     def items_signature(self, items):
         return tuple(
             (
+                bool(item.get('is_manual', False)),
+                item.get('custom_description', ''),
                 item['product_id'],
                 item['batch_id'],
                 float(item['qty']),
@@ -622,15 +663,54 @@ class InvoiceEditorWidget(QWidget):
         )
 
     def update_current_transfer_scope_from_items(self, items):
-        self.current_transfer_batch_ids = {item['batch_id'] for item in items}
+        self.current_transfer_batch_ids = {
+            item['batch_id'] for item in items
+            if not item.get('is_manual') and item.get('batch_id') is not None
+        }
         self.current_transfer_qty_by_batch = {
             item['batch_id']: float(item['qty'])
             for item in items
+            if not item.get('is_manual') and item.get('batch_id') is not None
         }
 
     def on_line_changed(self):
         self.calc_totals()
         self.persist_current_transfer()
+
+    def _sync_manual_detail_ids(self):
+        """Sync Detail_ID for newly persisted manual rows so subsequent edits update in place."""
+        if not self.current_id or not hasattr(self.manager, 'external_transfers'):
+            return
+        has_unsynced = any(
+            isinstance((self.table.item(r, 0).data(Qt.UserRole) if self.table.item(r, 0) else None), dict)
+            and self.table.item(r, 0).data(Qt.UserRole).get('is_manual')
+            and self.table.item(r, 0).data(Qt.UserRole).get('detail_id') is None
+            for r in range(self.table.rowCount())
+        )
+        if not has_unsynced:
+            return
+        try:
+            details = self.manager.external_transfers.get_transfer_details(self.current_id)
+            manual_details = [
+                d for d in details
+                if d.get('Is_Manual') or d.get('Batch_ID') is None
+            ]
+            manual_idx = 0
+            for r in range(self.table.rowCount()):
+                table_item = self.table.item(r, 0)
+                if not table_item:
+                    continue
+                meta = table_item.data(Qt.UserRole)
+                if isinstance(meta, dict) and meta.get('is_manual'):
+                    txt_desc = self.table.cellWidget(r, 0)
+                    if not txt_desc or not txt_desc.text().strip():
+                        continue
+                    if manual_idx < len(manual_details):
+                        meta['detail_id'] = manual_details[manual_idx].get('Detail_ID')
+                        table_item.setData(Qt.UserRole, meta)
+                        manual_idx += 1
+        except Exception as e:
+            logging.error(f"Error syncing manual detail ids: {e}")
 
     def persist_current_transfer(self):
         if self.is_loading_transfer or self.is_persisting_transfer:
@@ -643,7 +723,9 @@ class InvoiceEditorWidget(QWidget):
         if self.is_return_mode():
             invalid_batch_ids = [
                 item['batch_id'] for item in items
-                if item['batch_id'] not in self.allowed_return_batch_ids
+                if not item.get('is_manual')
+                and item.get('batch_id') is not None
+                and item['batch_id'] not in self.allowed_return_batch_ids
                 and item['batch_id'] not in self.current_transfer_batch_ids
             ]
             if invalid_batch_ids:
@@ -679,6 +761,7 @@ class InvoiceEditorWidget(QWidget):
             return False
 
         self.last_persist_signature = signature
+        self._sync_manual_detail_ids()
         self.update_current_transfer_scope_from_items(items)
         self.refresh_batches_cache(include_zero=bool(self.current_id))
         return True
@@ -744,6 +827,82 @@ class InvoiceEditorWidget(QWidget):
         p_ttc = p_ht * (1.0 - (discount / 100.0)) * (1.0 + (tax_rate / 100.0))
         return round(p_ttc, 2)
 
+    def on_add_manual_clicked(self):
+        self.add_manual_line_to_invoice()
+
+    def add_manual_line_to_invoice(self, description="", initial_qty=1, unit_price=0.0, note="", detail_id=None):
+        """إضافة سطر نصي يدوي (حر) مع دعم الكتابة المباشرة أو المسح بالباركود."""
+        if not self.is_loading_transfer and not self.save_header_only(show_message=False):
+            return False
+
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+
+        q_item = QTableWidgetItem()
+        q_item.setData(Qt.UserRole, {
+            'id': None,
+            'batch_id': None,
+            'is_billable': True,
+            'is_manual': True,
+            'detail_id': detail_id
+        })
+        self.table.setItem(row, 0, q_item)
+
+        txt_desc = BarcodeLineEdit()
+        txt_desc.setPlaceholderText("Saisir désignation ou scanner code-barres...")
+        txt_desc.setText(str(description or ""))
+        txt_desc.setStyleSheet("padding: 4px 8px;")
+
+        lbl_source = QLabel("Saisie manuelle (Hors stock)")
+        lbl_source.setAlignment(Qt.AlignCenter)
+        lbl_source.setStyleSheet("color: #7f8c8d; font-style: italic;")
+
+        sb_qty = QSpinBox()
+        sb_qty.setRange(1, 999999)
+        sb_qty.setValue(max(1, int(initial_qty or 1)))
+        sb_qty.setAlignment(Qt.AlignCenter)
+
+        sb_price = QDoubleSpinBox()
+        sb_price.setRange(0, 1000000)
+        sb_price.setValue(float(unit_price or 0.0))
+        sb_price.setGroupSeparatorShown(True)
+        sb_price.setToolTip("Prix unitaire TTC (saisie manuelle)")
+
+        txt_obs = QLineEdit()
+        txt_obs.setPlaceholderText("Note...")
+        txt_obs.setText(str(note or ""))
+
+        lbl_line = QLabel("0.00")
+        lbl_line.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lbl_line.setStyleSheet("font-weight: bold; color: #2980b9; padding-right: 5px;")
+
+        btn_del = QPushButton("✕")
+        btn_del.setStyleSheet("color: #e74c3c; font-weight: bold; border: none;")
+        btn_del.clicked.connect(lambda: self.remove_row_at_btn(btn_del))
+
+        self.table.setCellWidget(row, 0, txt_desc)
+        self.table.setCellWidget(row, 1, lbl_source)
+        self.table.setCellWidget(row, 2, sb_qty)
+        self.table.setCellWidget(row, 3, sb_price)
+        self.table.setCellWidget(row, 4, txt_obs)
+        self.table.setCellWidget(row, 5, lbl_line)
+        self.table.setCellWidget(row, 6, btn_del)
+
+        txt_desc.editingFinished.connect(self.on_line_changed)
+        sb_qty.valueChanged.connect(self.on_line_changed)
+        sb_price.valueChanged.connect(self.on_line_changed)
+        txt_obs.editingFinished.connect(self.persist_current_transfer)
+
+        self.calc_totals()
+        if str(description or "").strip() and not self.is_loading_transfer:
+            if not self.persist_current_transfer():
+                self.table.removeRow(row)
+                self.calc_totals()
+                return False
+        elif not self.is_loading_transfer:
+            txt_desc.setFocus()
+        return True
+
     def add_batch_to_invoice(self, batch, initial_qty=1):
         if self.is_return_mode() and not self.is_return_batch_allowed(batch):
             QMessageBox.warning(self, "Attention", "Ce lot n'appartient pas au sous-traitant selectionne ou n'est plus disponible au retour.")
@@ -755,7 +914,7 @@ class InvoiceEditorWidget(QWidget):
         # منع التكرار وزيادة الكمية فقط
         for r in range(self.table.rowCount()):
             cb = self.table.cellWidget(r, 1)
-            if cb and cb.currentData() and cb.currentData().get('Batch_ID') == batch['Batch_ID']:
+            if cb and hasattr(cb, 'currentData') and cb.currentData() and cb.currentData().get('Batch_ID') == batch['Batch_ID']:
                 sb = self.table.cellWidget(r, 2)
                 if sb and sb.value() < sb.maximum():
                     sb.setValue(sb.value() + 1)
