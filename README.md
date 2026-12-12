@@ -1,9 +1,10 @@
-# StockLam / MODERNSTOCK
+# StockLam / MODERNSTOCK / TASHKHISS
 
-Application de gestion de stock avec deux brands depuis le même code source:
+Application de gestion de stock avec plusieurs brands depuis le même code source:
 
 - `stocklam`: version générale, exe `StockLam`
 - `modernstock`: version ModernLam, exe `MODERNSTOCK`
+- `tashkhiss`: version Tashkhiss (Centre de Diagnostic Médical), exe `TASHKHISS`
 
 ## Installation Dev
 
@@ -24,12 +25,14 @@ Lancer un brand précis:
 ```powershell
 python main.py stocklam
 python main.py modernstock
+python main.py tashkhiss
 ```
 
 Il est aussi possible d'utiliser:
 
 ```powershell
 python main.py --brand modernstock
+python main.py --brand tashkhiss
 ```
 
 ## Fichier `.env`
@@ -110,7 +113,19 @@ Résultat:
 dist\MODERNSTOCK\MODERNSTOCK.exe
 ```
 
-Compiler les deux:
+Compiler TASHKHISS:
+
+```powershell
+venv\Scripts\python.exe pyinstaller.py tashkhiss
+```
+
+Résultat:
+
+```text
+dist\TASHKHISS\TASHKHISS.exe
+```
+
+Compiler tous les brands:
 
 ```powershell
 venv\Scripts\python.exe pyinstaller.py all

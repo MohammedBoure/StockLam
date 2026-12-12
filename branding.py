@@ -27,6 +27,14 @@ BRANDS = {
         "logo": os.path.join("brand_assets", "modernstock", "logo.png"),
         "banner": os.path.join("brand_assets", "modernstock", "logo2.png"),
     },
+    "tashkhiss": {
+        "app_name": "TASHKHISS",
+        "exe_name": "TASHKHISS",
+        "organization_name": "Tashkhiss",
+        "settings_app_name": "StockManager",
+        "lock_file_name": "tashkhiss_stockmanager.lock",
+        "logo": os.path.join("brand_assets", "tashkhiss", "logo.png"),
+    },
 }
 
 BRAND_ALIASES = {
@@ -36,6 +44,10 @@ BRAND_ALIASES = {
     "modern_stock": "modernstock",
     "modernlam": "modernstock",
     "modern_lam": "modernstock",
+    "tashkhiss": "tashkhiss",
+    "tashkhis": "tashkhiss",
+    "tashkiss": "tashkhiss",
+    "tashkhiss_diagnostic": "tashkhiss",
 }
 
 

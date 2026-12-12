@@ -25,7 +25,8 @@ try:
     configure_runtime_brand(sys.argv)
 except ValueError as e:
     print(e)
-    print("Usage: python main.py [stocklam|modernstock]")
+    valid_brands = "|".join(branding.BRANDS)
+    print(f"Usage: python main.py [{valid_brands}]")
     sys.exit(2)
 
 import pandas as pd
@@ -53,7 +54,10 @@ os.environ["QT_LOGGING_RULES"] = "*.warning=false"
 
 # مسار ملف السجل
 if getattr(sys, "frozen", False):
-    _runtime_data_dir = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), "StockLam")
+    _runtime_data_dir = os.path.join(
+        os.getenv("LOCALAPPDATA") or os.path.expanduser("~"),
+        branding.get_organization_name(),
+    )
     os.makedirs(_runtime_data_dir, exist_ok=True)
 else:
     _runtime_data_dir = os.path.abspath(".")

@@ -130,7 +130,7 @@ def build_lims_production(brand_key=DEFAULT_BRAND_KEY):
 def parse_args():
     valid = ", ".join(sorted(BRANDS))
     parser = argparse.ArgumentParser(
-        description="Build StockLam or MODERNSTOCK from the shared source tree."
+        description=f"Build a branded executable ({', '.join(BRANDS)}) from the shared source tree."
     )
     parser.add_argument(
         "brand",
