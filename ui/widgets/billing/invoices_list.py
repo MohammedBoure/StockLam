@@ -989,12 +989,13 @@ class InvoicesListWidget(QWidget):
                 is_billable = bool(item.get('Is_Billable', True if is_manual else False))
                 qty = item.get('Qty_Transferred', 0)
                 qty_numeric = float(qty or 0)
-                price = float(item.get('Unit_Price', 0))
-                line_val = (qty_numeric * price) if is_billable else 0.0
+                price = float(item.get('Unit_Price') or 0)
+                is_free = (not is_billable) or price <= 0
+                line_val = 0.0 if is_free else (qty_numeric * price)
                 grand_total += line_val
 
-                pu_text = format_money(price) if is_billable else "/"
-                obs_text = format_money(line_val) if is_billable else "<font color='red'>Gratuit</font>"
+                pu_text = "/" if is_free else format_money(price)
+                obs_text = "<font color='red'>Gratuit</font>" if is_free else format_money(line_val)
                 if is_manual:
                     manual_desc = escape_xml(str(item.get('Custom_Description') or item.get('Product_Name') or '-'))
                     note_str = str(item.get('Line_Note') or '').strip()
