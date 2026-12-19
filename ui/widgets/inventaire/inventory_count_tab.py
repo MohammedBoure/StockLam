@@ -795,7 +795,13 @@ class InventoryCountTab(QWidget):
             QMessageBox.warning(self, "Inventaire", "Cette session n'est pas ouverte au comptage.")
             return
         session_id = self.current_session_id
-        dialog = InventoryCountScanDialog(self.data_manager, session_id, self.current_user, self)
+        dialog = InventoryCountScanDialog(
+            self.data_manager,
+            session_id,
+            self.current_user,
+            self,
+            session_info=self.current_session,
+        )
         dialog.scan_recorded.connect(self.on_scan_recorded)
         dialog.exec()
         self.current_session_id = session_id

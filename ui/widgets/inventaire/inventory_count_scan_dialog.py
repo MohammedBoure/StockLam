@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
+    QDialogButtonBox,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -130,23 +131,44 @@ QSplitter::handle:horizontal {
 class InventoryCountScanDialog(QDialog):
     scan_recorded = Signal()
 
-    def __init__(self, data_manager, session_id, current_user=None, parent=None):
+    def __init__(self, data_manager, session_id, current_user=None, parent=None, session_info=None):
         super().__init__(parent)
         self.data_manager = data_manager
         self.session_id = session_id
+        self.session_info = session_info or {}
         self.current_user = current_user or {}
         self.pending_barcode = ""
         self.pending_line = None
+        self.pending_candidates = []
         self.last_loaded_barcode = ""
         self._shown_maximized = False
         self.detail_labels = {}
 
-        self.setWindowTitle("Scanner inventaire")
+        self.setWindowTitle(self._build_window_title())
         self.setObjectName("inventoryScanner")
         self.setMinimumSize(900, 600)
         self.resize(1180, 760)
         self.setStyleSheet(SCAN_STYLE)
         self.init_ui()
+
+    def _scope_summary_text(self):
+        info = self.session_info or {}
+        scope_type = info.get("Scope_Type")
+        if scope_type == "LOCATION":
+            return f"Emplacement : {info.get('Location_Name') or '-'}"
+        if scope_type == "FAMILY":
+            return f"Famille : {info.get('Family_Name') or '-'}"
+        if scope_type == "PRODUCT":
+            return f"Produit : {info.get('Product_Name') or '-'}"
+        if scope_type == "ALL":
+            return "Global (tous emplacements)"
+        return ""
+
+    def _build_window_title(self):
+        scope_text = self._scope_summary_text()
+        if scope_text:
+            return f"Scanner inventaire — {scope_text}"
+        return "Scanner inventaire"
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -195,6 +217,17 @@ class InventoryCountScanDialog(QDialog):
         self.close_btn.setFixedWidth(90)
         form.addWidget(self.close_btn, 1, 3)
         form.setColumnStretch(0, 1)
+
+        scope_text = self._scope_summary_text()
+        if scope_text:
+            session_name = (self.session_info or {}).get("Session_Name") or f"#{self.session_id}"
+            self.scope_badge_label = QLabel(f"Session : {session_name}   |   Périmètre : {scope_text}")
+            self.scope_badge_label.setStyleSheet(
+                "color: #0b666a; font-size: 12px; font-weight: 800; "
+                "background: #e9f5f4; border: 1px solid #b8dedb; border-radius: 5px; padding: 5px 10px;"
+            )
+            form.addWidget(self.scope_badge_label, 2, 0, 1, 4)
+
         layout.addWidget(scan_panel)
 
         self.product_summary = QFrame()
@@ -318,7 +351,7 @@ class InventoryCountScanDialog(QDialog):
             color = "#1e8449"
             border = "#82e0aa"
             background = "#eef9f1"
-        elif status == "UNKNOWN":
+        elif status in {"UNKNOWN", "MULTIPLE"}:
             color = "#b9770e"
             border = "#f5c542"
             background = "#fff8e6"
@@ -406,16 +439,20 @@ class InventoryCountScanDialog(QDialog):
         ]
         self.product_meta_label.setText(" | ".join(meta_values))
 
-    def _find_line_for_barcode(self, barcode):
+    def _find_lines_for_barcode(self, barcode):
         manager = self._manager()
         if not manager:
-            return None
+            return []
+
+        multi_lookup = getattr(manager, "get_session_lines_by_barcode", None)
+        if callable(multi_lookup):
+            return list(multi_lookup(self.session_id, barcode) or [])
 
         exact_lookup = getattr(manager, "get_session_line_by_barcode", None)
         if callable(exact_lookup):
             line = exact_lookup(self.session_id, barcode)
             if line:
-                return line
+                return [line]
 
         lines = manager.get_session_lines(self.session_id, search=barcode)
         normalized = self._normalize_code(barcode)
@@ -438,10 +475,72 @@ class InventoryCountScanDialog(QDialog):
                 product_matches.append(line)
 
         if internal_matches:
-            return internal_matches[0]
+            return internal_matches
         if product_matches:
-            return product_matches[0]
-        return None
+            return product_matches
+        return []
+
+    def _find_line_for_barcode(self, barcode):
+        lines = self._find_lines_for_barcode(barcode)
+        return lines[0] if lines else None
+
+    def _choose_line_dialog(self, lines, barcode):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Choisir l'emplacement / le lot — {barcode}")
+        dialog.setMinimumSize(780, 320)
+        dialog.setStyleSheet(SCAN_STYLE)
+
+        layout = QVBoxLayout(dialog)
+        info_label = QLabel(
+            f"Le code-barres <b>{barcode}</b> correspond à <b>{len(lines)}</b> lots/emplacements. "
+            "Sélectionnez la ligne exacte à compter :"
+        )
+        info_label.setWordWrap(True)
+        layout.addWidget(info_label)
+
+        table = QTableWidget(len(lines), 7)
+        table.setHorizontalHeaderLabels(
+            ["Produit", "Emplacement", "Lot", "Expiration", "Programmé", "Compté", "Statut"]
+        )
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setStretchLastSection(True)
+
+        for row, line in enumerate(lines):
+            values = [
+                self._text_value(line, "Product_Name"),
+                self._text_value(line, "Location_Name"),
+                self._text_value(line, "Lot_Number"),
+                self._text_value(line, "Expiry_Date"),
+                self._quantity_value(line, "Program_Qty_Snapshot"),
+                self._quantity_value(line, "Counted_Qty"),
+                self._text_value(line, "Line_Status"),
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setData(Qt.UserRole, line)
+                table.setItem(row, col, item)
+
+        table.resizeColumnsToContents()
+        table.selectRow(0)
+        table.doubleClicked.connect(dialog.accept)
+        layout.addWidget(table)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return None
+
+        selected_row = table.currentRow()
+        if selected_row < 0:
+            return None
+        return lines[selected_row]
 
     def _normalize_code(self, value):
         return str(value or "").strip().lower()
@@ -476,6 +575,7 @@ class InventoryCountScanDialog(QDialog):
             self.barcode_lookup_timer.stop()
             self.pending_barcode = ""
             self.pending_line = None
+            self.pending_candidates = []
             self.last_loaded_barcode = ""
             return
 
@@ -498,6 +598,17 @@ class InventoryCountScanDialog(QDialog):
 
         if barcode == self.last_loaded_barcode:
             if move_focus_to_qty:
+                if len(self.pending_candidates) > 1 and not self.pending_line:
+                    chosen = self._choose_line_dialog(self.pending_candidates, barcode)
+                    if not chosen:
+                        self.barcode_input.setFocus()
+                        return
+                    self.pending_line = chosen
+                    self._set_details(self.pending_line, barcode)
+                    self.qty_input.setValue(self._default_quantity_for_line(self.pending_line))
+                    product = self.pending_line.get("Product_Name") or barcode
+                    loc = self.pending_line.get("Location_Name") or "-"
+                    self._set_result("READY", f"{product} ({loc}) - saisissez la quantite physique puis Entrer.")
                 self.qty_input.setFocus()
                 self.qty_input.selectAll()
             return
@@ -512,17 +623,36 @@ class InventoryCountScanDialog(QDialog):
             return
 
         self.pending_barcode = barcode
+        self.pending_candidates = []
+        self.pending_line = None
         try:
-            self.pending_line = self._find_line_for_barcode(barcode)
+            candidates = self._find_lines_for_barcode(barcode)
         except Exception as exc:
             logging.error(f"Unable to load inventory scan details: {exc}", exc_info=True)
-            self.pending_line = None
             self._set_result("ERROR", str(exc))
             if move_focus_to_qty:
                 self.barcode_input.setFocus()
             return
 
         self.last_loaded_barcode = barcode
+        self.pending_candidates = candidates
+
+        if len(candidates) > 1:
+            if not move_focus_to_qty:
+                # Avoid interrupting manual typing with a modal dialog during debounce preview.
+                self._set_result(
+                    "MULTIPLE",
+                    f"{len(candidates)} lots/emplacements trouvés pour {barcode} — appuyez sur Entrée pour choisir.",
+                )
+                return
+            chosen = self._choose_line_dialog(candidates, barcode)
+            if not chosen:
+                self.barcode_input.setFocus()
+                return
+            self.pending_line = chosen
+        elif len(candidates) == 1:
+            self.pending_line = candidates[0]
+
         self._set_details(self.pending_line, barcode)
         self.qty_input.setValue(self._default_quantity_for_line(self.pending_line))
         if move_focus_to_qty:
@@ -531,7 +661,8 @@ class InventoryCountScanDialog(QDialog):
 
         if self.pending_line:
             product = self.pending_line.get("Product_Name") or barcode
-            self._set_result("READY", f"{product} - saisissez la quantite physique puis Entrer.")
+            loc = self.pending_line.get("Location_Name") or "-"
+            self._set_result("READY", f"{product} ({loc}) - saisissez la quantite physique puis Entrer.")
         else:
             self._set_result("UNKNOWN", "Code-barres inconnu. Saisissez une quantite pour l'enregistrer.")
 
@@ -552,6 +683,23 @@ class InventoryCountScanDialog(QDialog):
             self.barcode_input.setFocus()
             return
 
+        selected_line_id = None
+        if self.pending_line and barcode == self.pending_barcode:
+            selected_line_id = self.pending_line.get("Line_ID")
+        elif barcode != self.last_loaded_barcode or len(self.pending_candidates) > 1:
+            # Ensure clicking Valider directly resolves multiple locations safely.
+            candidates = self._find_lines_for_barcode(barcode)
+            if len(candidates) > 1:
+                chosen = self._choose_line_dialog(candidates, barcode)
+                if not chosen:
+                    self.barcode_input.setFocus()
+                    return
+                self.pending_line = chosen
+                selected_line_id = chosen.get("Line_ID")
+            elif len(candidates) == 1:
+                self.pending_line = candidates[0]
+                selected_line_id = candidates[0].get("Line_ID")
+
         try:
             result = manager.scan_barcode(
                 self.session_id,
@@ -559,6 +707,7 @@ class InventoryCountScanDialog(QDialog):
                 qty,
                 self._user_id(),
                 replace_counted=True,
+                line_id=selected_line_id,
             )
         except Exception as exc:
             logging.error(f"Unable to record inventory scan: {exc}", exc_info=True)
@@ -574,6 +723,7 @@ class InventoryCountScanDialog(QDialog):
 
         self.pending_barcode = ""
         self.pending_line = result.get("line")
+        self.pending_candidates = []
         self.last_loaded_barcode = ""
         self.barcode_input.clear()
         self.qty_input.setValue(1)
