@@ -747,7 +747,17 @@ class InvoicesListWidget(QWidget):
             add("Ville :", value(partner_info, "City"))
 
         if show("partner_show_type", "partner_show_identity"):
-            add("Type :", value(partner_info, "Partner_Type"))
+            partner_type_map = {
+                "Laboratory": "Laboratoire",
+                "Doctor": "Médecin",
+                "Hospital": "Hôpital",
+                "Pharmacy": "Pharmacie",
+                "CareRoom": "Salle de Soins",
+                "Clinic": "Clinique",
+                "Other": "Autre",
+            }
+            raw_type = value(partner_info, "Partner_Type")
+            add("Type :", partner_type_map.get(raw_type, raw_type))
         if show("partner_show_agrement", "partner_show_identity"):
             add("Agrément :", value(partner_info, "Agrement_Number", "Agreement_Number"))
         if show("partner_show_tax_id", "partner_show_identity"):
