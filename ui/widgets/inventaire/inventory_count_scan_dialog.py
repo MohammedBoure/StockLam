@@ -166,13 +166,13 @@ class InventoryCountScanDialog(QDialog):
         self.barcode_input = QLineEdit()
         self.barcode_input.setObjectName("barcodeInput")
         self.barcode_input.setPlaceholderText("Scanner ou saisir un code-barres")
-        self.barcode_input.returnPressed.connect(self.load_barcode_details)
+        self.barcode_input.returnPressed.connect(lambda: self.load_barcode_details(move_focus_to_qty=True))
         self.barcode_input.textChanged.connect(self.schedule_barcode_lookup)
         form.addWidget(self.barcode_input, 1, 0)
 
         self.barcode_lookup_timer = QTimer(self)
         self.barcode_lookup_timer.setSingleShot(True)
-        self.barcode_lookup_timer.timeout.connect(self.load_barcode_details)
+        self.barcode_lookup_timer.timeout.connect(lambda: self.load_barcode_details(move_focus_to_qty=False))
 
         qty_label = QLabel("Quantité")
         qty_label.setObjectName("fieldLabel")
@@ -488,15 +488,18 @@ class InventoryCountScanDialog(QDialog):
 
         self.barcode_lookup_timer.start(220)
 
-    def load_barcode_details(self):
+    def load_barcode_details(self, move_focus_to_qty=True):
+        # Stop any pending debounce preview so Enter/scanner always wins cleanly.
+        self.barcode_lookup_timer.stop()
         barcode = self.barcode_input.text().strip()
         if not barcode:
             self.barcode_input.setFocus()
             return
 
         if barcode == self.last_loaded_barcode:
-            self.qty_input.setFocus()
-            self.qty_input.selectAll()
+            if move_focus_to_qty:
+                self.qty_input.setFocus()
+                self.qty_input.selectAll()
             return
 
         manager = self._manager()
@@ -504,7 +507,8 @@ class InventoryCountScanDialog(QDialog):
             status = "ERROR"
             message = "Le gestionnaire d'inventaire n'est pas disponible."
             self._set_result(status, message)
-            self.barcode_input.setFocus()
+            if move_focus_to_qty:
+                self.barcode_input.setFocus()
             return
 
         self.pending_barcode = barcode
@@ -514,14 +518,16 @@ class InventoryCountScanDialog(QDialog):
             logging.error(f"Unable to load inventory scan details: {exc}", exc_info=True)
             self.pending_line = None
             self._set_result("ERROR", str(exc))
-            self.barcode_input.setFocus()
+            if move_focus_to_qty:
+                self.barcode_input.setFocus()
             return
 
         self.last_loaded_barcode = barcode
         self._set_details(self.pending_line, barcode)
         self.qty_input.setValue(self._default_quantity_for_line(self.pending_line))
-        self.qty_input.setFocus()
-        self.qty_input.selectAll()
+        if move_focus_to_qty:
+            self.qty_input.setFocus()
+            self.qty_input.selectAll()
 
         if self.pending_line:
             product = self.pending_line.get("Product_Name") or barcode
@@ -530,7 +536,8 @@ class InventoryCountScanDialog(QDialog):
             self._set_result("UNKNOWN", "Code-barres inconnu. Saisissez une quantite pour l'enregistrer.")
 
     def record_current_quantity(self):
-        barcode = self.pending_barcode or self.barcode_input.text().strip()
+        self.barcode_lookup_timer.stop()
+        barcode = self.barcode_input.text().strip() or self.pending_barcode
         qty = self.qty_input.value()
         if not barcode:
             self.barcode_input.setFocus()
