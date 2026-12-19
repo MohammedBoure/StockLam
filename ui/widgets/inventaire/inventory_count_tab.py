@@ -6,6 +6,7 @@ import datetime
 from decimal import Decimal
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -389,7 +390,7 @@ class InventoryCountTab(QWidget):
         lines_layout.setContentsMargins(0, 0, 0, 0)
         lines_layout.setSpacing(0)
 
-        self.lines_table = QTableWidget(0, 10)
+        self.lines_table = QTableWidget(0, 11)
         self.lines_table.setHorizontalHeaderLabels([
             "Produit",
             "Code-barres",
@@ -397,6 +398,7 @@ class InventoryCountTab(QWidget):
             "Expiration",
             "Emplacement",
             "Stock\nProgrammé",
+            "Stock\nActuel",
             "Stock\nCompté",
             "Écart",
             "Statut",
@@ -423,15 +425,21 @@ class InventoryCountTab(QWidget):
 
         self.btn_new = QPushButton("Nouvelle session")
         self.btn_scan = QPushButton("Scanner")
+        self.btn_refresh_snapshot = QPushButton("Actualiser le stock")
+        self.btn_refresh_snapshot.setToolTip(
+            "Met à jour la colonne Stock Programmé depuis le stock actuel sans effacer les quantités déjà comptées."
+        )
         self.btn_refresh = QPushButton("Actualiser")
 
         self.btn_new.clicked.connect(self.create_session)
         self.btn_scan.clicked.connect(self.open_scan_dialog)
+        self.btn_refresh_snapshot.clicked.connect(self.refresh_snapshot)
         self.btn_refresh.clicked.connect(self.load_sessions)
 
         action_buttons = (
             self.btn_new,
             self.btn_scan,
+            self.btn_refresh_snapshot,
             self.btn_refresh,
         )
         for button in action_buttons:
@@ -523,9 +531,9 @@ class InventoryCountTab(QWidget):
         header.setMinimumHeight(42)
         header.setMinimumSectionSize(84)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for column in range(1, 9):
+        for column in range(1, 10):
             header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(9, QHeaderView.Stretch)
+        header.setSectionResizeMode(10, QHeaderView.Stretch)
 
     def _manager(self):
         return getattr(self.data_manager, "inventory_counts", None)
@@ -550,6 +558,7 @@ class InventoryCountTab(QWidget):
         permission_map = (
             ("btn_new", "act_inventory_create"),
             ("btn_scan", "act_inventory_scan"),
+            ("btn_refresh_snapshot", "act_inventory_scan"),
             ("btn_export", "act_inventory_export"),
         )
         for button_name, permission in permission_map:
@@ -603,6 +612,7 @@ class InventoryCountTab(QWidget):
         else:
             self.session_context_label.setText("Aucune session")
         self.btn_scan.setEnabled(has_session and is_open)
+        self.btn_refresh_snapshot.setEnabled(has_session and is_open)
 
     def load_sessions(self):
         manager = self._manager()
@@ -703,6 +713,11 @@ class InventoryCountTab(QWidget):
             }
             display_line_status = status_line_tr.get(line.get("Line_Status"), line.get("Line_Status"))
             
+            live_qty_raw = line.get("Quantity_Current")
+            snapshot_qty_raw = line.get("Program_Qty_Snapshot")
+            is_unknown = line.get("Line_Status") == "UNKNOWN"
+            live_qty_display = "-" if is_unknown or live_qty_raw is None else format_quantity(live_qty_raw)
+
             self._set_row(
                 self.lines_table,
                 row_index,
@@ -712,13 +727,28 @@ class InventoryCountTab(QWidget):
                     line.get("Lot_Number"),
                     line.get("Expiry_Date"),
                     line.get("Location_Name"),
-                    format_quantity(line.get("Program_Qty_Snapshot")),
+                    format_quantity(snapshot_qty_raw),
+                    live_qty_display,
                     format_quantity(line.get("Counted_Qty")),
                     format_quantity(line.get("Difference_Qty")),
                     display_line_status,
                     line.get("Comment"),
                 ],
             )
+            if not is_unknown and live_qty_raw is not None:
+                try:
+                    if Decimal(str(live_qty_raw)) != Decimal(str(snapshot_qty_raw or 0)):
+                        live_item = self.lines_table.item(row_index, 6)
+                        if live_item:
+                            live_item.setForeground(QColor("#b9770e"))
+                            font = live_item.font()
+                            font.setBold(True)
+                            live_item.setFont(font)
+                            live_item.setToolTip(
+                                "Le stock actuel a changé depuis la création de la session."
+                            )
+                except Exception:
+                    pass
             # Attach Line_ID to the first item for easy retrieval
             first_item = self.lines_table.item(row_index, 0)
             if first_item:
@@ -814,6 +844,57 @@ class InventoryCountTab(QWidget):
         self.load_lines()
         self.refresh_summary()
 
+    def refresh_snapshot(self):
+        manager = self._manager()
+        if not manager or not self.current_session_id:
+            return
+        if (self.current_session or {}).get("Status") not in {"Counting", "Review"}:
+            QMessageBox.warning(
+                self,
+                "Inventaire",
+                "Seules les sessions ouvertes peuvent être actualisées depuis le stock actuel.",
+            )
+            return
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Actualiser le stock programmé")
+        msg.setIcon(QMessageBox.Question)
+        msg.setText(
+            "Mettre à jour la colonne « Stock Programmé » à partir du stock actuel ?\n"
+            "Les quantités déjà comptées et l'historique des scans seront conservés."
+        )
+        btn_uncounted = msg.addButton("Non comptés uniquement", QMessageBox.AcceptRole)
+        btn_all = msg.addButton("Toutes les lignes", QMessageBox.ActionRole)
+        msg.addButton("Annuler", QMessageBox.RejectRole)
+        msg.setDefaultButton(btn_uncounted)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == btn_uncounted:
+            only_uncounted = True
+        elif clicked == btn_all:
+            only_uncounted = False
+        else:
+            return
+
+        session_id = self.current_session_id
+        try:
+            result = manager.refresh_snapshot_quantities(session_id, only_uncounted=only_uncounted)
+        except Exception as exc:
+            logging.error(f"Unable to refresh inventory snapshot: {exc}", exc_info=True)
+            QMessageBox.critical(self, "Inventaire", f"Erreur lors de l'actualisation : {exc}")
+            return
+
+        if not result.get("success"):
+            QMessageBox.warning(self, "Inventaire", result.get("message") or "Échec de l'actualisation.")
+            return
+
+        QMessageBox.information(self, "Inventaire", result.get("message") or "Stock programmé actualisé.")
+        self.load_sessions()
+        self._select_session(session_id)
+        self.load_lines()
+        self.refresh_summary()
+
     def _confirm_sensitive_action(self, title, action_text):
         alphabet = "".join(ch for ch in string.ascii_uppercase if ch not in "IO")
         code = "".join(random.choice(alphabet) for _ in range(3))
@@ -893,7 +974,7 @@ class InventoryCountTab(QWidget):
         if not manager:
             return
             
-        current_qty_str = self.lines_table.item(row, 6).text()
+        current_qty_str = self.lines_table.item(row, 7).text()
         try:
             current_qty = float(current_qty_str.replace(" ", ""))
         except ValueError:

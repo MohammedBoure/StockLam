@@ -338,6 +338,96 @@ class InventoryCountManager:
             logging.error(f"Error building inventory count snapshot: {err}", exc_info=True)
             return False
 
+    def refresh_snapshot_quantities(self, session_id, only_uncounted=False) -> Dict:
+        """
+        Safely refresh Program_Qty_Snapshot from live Inventory_Batches.Quantity_Current
+        without erasing Counted_Qty, UNKNOWN lines, or scan history.
+        NOT_COUNTED lines keep their NOT_COUNTED status even when live stock becomes 0.
+        """
+        conn = None
+        cursor = None
+        try:
+            conn = self.db.get_raw_connection()
+            conn.start_transaction()
+            cursor = conn.cursor(dictionary=True)
+
+            session = self._fetch_session(cursor, session_id)
+            if not session:
+                conn.rollback()
+                return {"success": False, "updated_count": 0, "message": "Session not found."}
+            if session.get("Status") not in self.OPEN_STATUSES:
+                conn.rollback()
+                return {
+                    "success": False,
+                    "updated_count": 0,
+                    "message": "Seules les sessions ouvertes (En cours / Révision) peuvent être actualisées.",
+                }
+
+            status_filter = "AND l.Line_Status = 'NOT_COUNTED'" if only_uncounted else ""
+            cursor.execute(
+                f"""
+                SELECT
+                    l.Line_ID,
+                    l.Program_Qty_Snapshot,
+                    l.Counted_Qty,
+                    l.Line_Status,
+                    b.Quantity_Current
+                FROM Inventory_Count_Lines l
+                JOIN Inventory_Batches b ON l.Batch_ID = b.Batch_ID
+                WHERE l.Session_ID = %s
+                  AND l.Batch_ID IS NOT NULL
+                  AND l.Line_Status <> 'UNKNOWN'
+                  {status_filter}
+                FOR UPDATE
+                """,
+                (session_id,)
+            )
+            rows = cursor.fetchall()
+            updated_count = 0
+
+            for row in rows:
+                old_snapshot = self._to_decimal(row.get("Program_Qty_Snapshot"))
+                live_qty = self._to_decimal(row.get("Quantity_Current"))
+                if old_snapshot == live_qty:
+                    continue
+
+                counted_qty = self._to_decimal(row.get("Counted_Qty"))
+                difference = self._difference(live_qty, counted_qty)
+                if row.get("Line_Status") == "NOT_COUNTED":
+                    # Preserve NOT_COUNTED so an uncounted batch with live stock 0 isn't marked OK.
+                    new_status = "NOT_COUNTED"
+                else:
+                    new_status = self._line_status(live_qty, counted_qty)
+
+                cursor.execute(
+                    """
+                    UPDATE Inventory_Count_Lines
+                    SET Program_Qty_Snapshot = %s,
+                        Difference_Qty = %s,
+                        Line_Status = %s
+                    WHERE Line_ID = %s
+                    """,
+                    (live_qty, difference, new_status, row["Line_ID"])
+                )
+                updated_count += 1
+
+            conn.commit()
+            return {
+                "success": True,
+                "updated_count": updated_count,
+                "message": f"{updated_count} ligne(s) mise(s) à jour depuis le stock actuel.",
+            }
+        except mysql.connector.Error as err:
+            if conn:
+                conn.rollback()
+            logging.error(f"Error refreshing inventory snapshot quantities: {err}", exc_info=True)
+            return {"success": False, "updated_count": 0, "message": str(err)}
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                conn.close()
+
     def scan_barcode(
         self,
         session_id,
