@@ -388,7 +388,26 @@ class InventoryCountTab(QWidget):
         lines_panel = QWidget()
         lines_layout = QVBoxLayout(lines_panel)
         lines_layout.setContentsMargins(0, 0, 0, 0)
-        lines_layout.setSpacing(0)
+        lines_layout.setSpacing(6)
+
+        quick_bar = QHBoxLayout()
+        quick_bar.setContentsMargins(0, 0, 0, 0)
+        quick_bar.setSpacing(6)
+        quick_label = QLabel("Code-barres rapide:")
+        quick_label.setObjectName("summaryTitle")
+        self.quick_barcode_input = QLineEdit()
+        self.quick_barcode_input.setPlaceholderText(
+            "Scanner ou saisir un code-barres + Entrée pour atteindre et corriger le produit..."
+        )
+        self.quick_barcode_input.returnPressed.connect(self.quick_find_and_edit_by_barcode)
+        self.btn_quick_barcode = QPushButton("Corriger")
+        self.btn_quick_barcode.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_quick_barcode.setStyleSheet("text-align: center; padding: 5px 14px;")
+        self.btn_quick_barcode.clicked.connect(self.quick_find_and_edit_by_barcode)
+        quick_bar.addWidget(quick_label)
+        quick_bar.addWidget(self.quick_barcode_input, 1)
+        quick_bar.addWidget(self.btn_quick_barcode)
+        lines_layout.addLayout(quick_bar)
 
         self.lines_table = QTableWidget(0, 11)
         self.lines_table.setHorizontalHeaderLabels([
@@ -459,6 +478,7 @@ class InventoryCountTab(QWidget):
             "EXCESS": SummaryCard("Excédent", "#d68910"),
             "NOT_COUNTED": SummaryCard("Non compté", "#607080"),
             "UNKNOWN": SummaryCard("Inconnu", "#8e44ad"),
+            "MODIFIED": SummaryCard("Stock modifié", "#b9770e"),
             "Estimated_Variance_Value": SummaryCard("Valeur écart", "#007572"),
         }
         for card in self.summary_cards.values():
@@ -486,7 +506,15 @@ class InventoryCountTab(QWidget):
         filters_layout.addWidget(self.search_input)
 
         self.status_filter = QComboBox()
-        self.status_filter.addItems(["Tous", "OK", "Manquant", "Excédent", "Non compté", "Inconnu"])
+        self.status_filter.addItems([
+            "Tous",
+            "Stock modifié",
+            "OK",
+            "Manquant",
+            "Excédent",
+            "Non compté",
+            "Inconnu",
+        ])
         self.status_filter.currentTextChanged.connect(self.load_lines)
         filters_layout.addWidget(self.status_filter)
         sidebar_layout.addSpacing(4)
@@ -613,6 +641,8 @@ class InventoryCountTab(QWidget):
             self.session_context_label.setText("Aucune session")
         self.btn_scan.setEnabled(has_session and is_open)
         self.btn_refresh_snapshot.setEnabled(has_session and is_open)
+        self.quick_barcode_input.setEnabled(has_session)
+        self.btn_quick_barcode.setEnabled(has_session)
 
     def load_sessions(self):
         manager = self._manager()
@@ -687,6 +717,7 @@ class InventoryCountTab(QWidget):
         status_text = self.status_filter.currentText()
         status_map = {
             "Tous": None,
+            "Stock modifié": "MODIFIED",
             "OK": "OK",
             "Manquant": "SHORT",
             "Excédent": "EXCESS",
@@ -703,7 +734,15 @@ class InventoryCountTab(QWidget):
             QMessageBox.warning(self, "Inventaire", f"Impossible de charger les lignes:\n{exc}")
             return
 
+        status_colors = {
+            "OK": "#238b55",
+            "SHORT": "#c0392b",
+            "EXCESS": "#d68910",
+            "NOT_COUNTED": "#607080",
+            "UNKNOWN": "#8e44ad",
+        }
         for row_index, line in enumerate(lines):
+            raw_status = line.get("Line_Status")
             status_line_tr = {
                 "OK": "OK",
                 "SHORT": "Manquant",
@@ -711,12 +750,18 @@ class InventoryCountTab(QWidget):
                 "NOT_COUNTED": "Non compté",
                 "UNKNOWN": "Inconnu"
             }
-            display_line_status = status_line_tr.get(line.get("Line_Status"), line.get("Line_Status"))
+            display_line_status = status_line_tr.get(raw_status, raw_status)
             
             live_qty_raw = line.get("Quantity_Current")
             snapshot_qty_raw = line.get("Program_Qty_Snapshot")
-            is_unknown = line.get("Line_Status") == "UNKNOWN"
+            is_unknown = raw_status == "UNKNOWN"
             live_qty_display = "-" if is_unknown or live_qty_raw is None else format_quantity(live_qty_raw)
+            is_modified = bool(line.get("Stock_Modified"))
+            if not is_modified and not is_unknown and live_qty_raw is not None:
+                try:
+                    is_modified = Decimal(str(live_qty_raw)) != Decimal(str(snapshot_qty_raw or 0))
+                except Exception:
+                    is_modified = False
 
             self._set_row(
                 self.lines_table,
@@ -735,24 +780,31 @@ class InventoryCountTab(QWidget):
                     line.get("Comment"),
                 ],
             )
-            if not is_unknown and live_qty_raw is not None:
-                try:
-                    if Decimal(str(live_qty_raw)) != Decimal(str(snapshot_qty_raw or 0)):
-                        live_item = self.lines_table.item(row_index, 6)
-                        if live_item:
-                            live_item.setForeground(QColor("#b9770e"))
-                            font = live_item.font()
-                            font.setBold(True)
-                            live_item.setFont(font)
-                            live_item.setToolTip(
-                                "Le stock actuel a changé depuis la création de la session."
-                            )
-                except Exception:
-                    pass
-            # Attach Line_ID to the first item for easy retrieval
+            if is_modified:
+                for col_idx in range(self.lines_table.columnCount()):
+                    cell_item = self.lines_table.item(row_index, col_idx)
+                    if cell_item:
+                        cell_item.setBackground(QColor("#fff8e6"))
+                live_item = self.lines_table.item(row_index, 6)
+                if live_item:
+                    live_item.setForeground(QColor("#b9770e"))
+                    font = live_item.font()
+                    font.setBold(True)
+                    live_item.setFont(font)
+                    live_item.setToolTip(
+                        "Le stock actuel a changé depuis le début de la session — veuillez recompter ce produit."
+                    )
+            status_item = self.lines_table.item(row_index, 9)
+            if status_item and raw_status in status_colors:
+                status_item.setForeground(QColor(status_colors[raw_status]))
+                font = status_item.font()
+                font.setBold(True)
+                status_item.setFont(font)
+            # Attach Line_ID and raw line dict to the first item for easy retrieval
             first_item = self.lines_table.item(row_index, 0)
             if first_item:
                 first_item.setData(Qt.UserRole, line.get("Line_ID"))
+                first_item.setData(Qt.UserRole + 1, line)
 
     def refresh_summary(self):
         for card in self.summary_cards.values():
@@ -969,34 +1021,185 @@ class InventoryCountTab(QWidget):
         
         menu.exec(self.lines_table.viewport().mapToGlobal(position))
 
-    def edit_line_quantity(self, line_id, row):
+    def _select_line_in_table(self, line_id):
+        for row in range(self.lines_table.rowCount()):
+            item = self.lines_table.item(row, 0)
+            if item and item.data(Qt.UserRole) == line_id:
+                self.lines_table.selectRow(row)
+                self.lines_table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+                return row
+        return -1
+
+    def _choose_line_for_quick_barcode(self, lines, barcode):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Choisir l'emplacement / le lot — {barcode}")
+        dialog.setMinimumSize(820, 320)
+        dialog.setStyleSheet(INVENTORY_STYLE)
+
+        layout = QVBoxLayout(dialog)
+        info = QLabel(
+            f"Le code-barres <b>{barcode}</b> correspond à <b>{len(lines)}</b> lignes. "
+            "Sélectionnez l'emplacement exact à corriger :"
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        table = QTableWidget(len(lines), 8)
+        table.setHorizontalHeaderLabels([
+            "Produit", "Emplacement", "Lot", "Expiration",
+            "Programmé", "Actuel", "Compté", "Écart",
+        ])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setStretchLastSection(True)
+
+        for row, line in enumerate(lines):
+            values = [
+                line.get("Product_Name") or "-",
+                line.get("Location_Name") or "-",
+                line.get("Lot_Number") or "-",
+                line.get("Expiry_Date") or "-",
+                format_quantity(line.get("Program_Qty_Snapshot")),
+                format_quantity(line.get("Quantity_Current")),
+                format_quantity(line.get("Counted_Qty")),
+                format_quantity(line.get("Difference_Qty")),
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                table.setItem(row, col, item)
+
+        table.resizeColumnsToContents()
+        table.selectRow(0)
+        table.doubleClicked.connect(dialog.accept)
+        layout.addWidget(table)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        idx = table.currentRow()
+        return lines[idx] if idx >= 0 else None
+
+    def _edit_line_quantity_dialog(self, line_id, current_qty, line_data=None):
         manager = self._manager()
         if not manager:
-            return
-            
-        current_qty_str = self.lines_table.item(row, 7).text()
-        try:
-            current_qty = float(current_qty_str.replace(" ", ""))
-        except ValueError:
-            current_qty = 0.0
-            
+            return False
+
+        if line_data:
+            name = line_data.get("Product_Name") or "-"
+            loc = line_data.get("Location_Name") or "-"
+            lot = line_data.get("Lot_Number") or "-"
+            snapshot_str = format_quantity(line_data.get("Program_Qty_Snapshot"))
+            live_str = (
+                "-"
+                if line_data.get("Line_Status") == "UNKNOWN" or line_data.get("Quantity_Current") is None
+                else format_quantity(line_data.get("Quantity_Current"))
+            )
+            prompt = (
+                f"Produit : {name}\n"
+                f"Emplacement : {loc}   |   Lot : {lot}\n"
+                f"Stock programmé : {snapshot_str}   |   Stock actuel : {live_str}\n\n"
+                "Entrez la nouvelle quantité comptée :"
+            )
+        else:
+            prompt = "Entrez la nouvelle quantité comptée :"
+
         new_qty, ok = QInputDialog.getDouble(
             self,
             "Corriger la quantité",
-            "Entrez la nouvelle quantité comptée :",
-            current_qty,
+            prompt,
+            float(current_qty),
             0,
             999999,
-            2
+            2,
         )
-        
-        if ok:
-            result = manager.set_counted_quantity(line_id, new_qty)
-            if result and isinstance(result, dict) and result.get("success"):
-                self.load_lines()
-                self.refresh_summary()
+        if not ok:
+            return False
+
+        result = manager.set_counted_quantity(line_id, new_qty)
+        if result and isinstance(result, dict) and result.get("success"):
+            self.load_lines()
+            self.refresh_summary()
+            self._select_line_in_table(line_id)
+            return True
+        QMessageBox.warning(self, "Erreur", "Impossible de mettre à jour la quantité.")
+        return False
+
+    def quick_find_and_edit_by_barcode(self):
+        manager = self._manager()
+        if not manager or not self.current_session_id:
+            QMessageBox.warning(self, "Inventaire", "Sélectionnez une session.")
+            return
+
+        barcode = self.quick_barcode_input.text().strip()
+        if not barcode:
+            self.quick_barcode_input.setFocus()
+            return
+
+        matches = []
+        multi_lookup = getattr(manager, "get_session_lines_by_barcode", None)
+        if callable(multi_lookup):
+            matches = list(multi_lookup(self.current_session_id, barcode) or [])
+        if not matches:
+            matches = list(manager.get_session_lines(self.current_session_id, search=barcode) or [])
+
+        if not matches:
+            QMessageBox.information(
+                self,
+                "Code-barres introuvable",
+                f"Aucun produit trouvé pour « {barcode} » dans cette session.",
+            )
+            self.quick_barcode_input.selectAll()
+            self.quick_barcode_input.setFocus()
+            return
+
+        if len(matches) == 1:
+            target = matches[0]
+        else:
+            target = self._choose_line_for_quick_barcode(matches, barcode)
+            if not target:
+                self.quick_barcode_input.selectAll()
+                self.quick_barcode_input.setFocus()
+                return
+
+        line_id = target.get("Line_ID")
+        row = self._select_line_in_table(line_id)
+        if row < 0:
+            # Show the line even if an active filter/search was hiding it.
+            self.status_filter.blockSignals(True)
+            self.status_filter.setCurrentText("Tous")
+            self.status_filter.blockSignals(False)
+            self.search_input.blockSignals(True)
+            self.search_input.setText(barcode)
+            self.search_input.blockSignals(False)
+            self.load_lines()
+            self._select_line_in_table(line_id)
+
+        session_status = (self.current_session or {}).get("Status")
+        if session_status in {"Counting", "Review"}:
+            if target.get("Line_Status") == "NOT_COUNTED" and target.get("Quantity_Current") is not None:
+                default_qty = float(Decimal(str(target.get("Quantity_Current"))))
             else:
-                QMessageBox.warning(self, "Erreur", "Impossible de mettre à jour la quantité.")
+                default_qty = float(Decimal(str(target.get("Counted_Qty") or 0)))
+            self._edit_line_quantity_dialog(line_id, default_qty, line_data=target)
+            self.quick_barcode_input.clear()
+        self.quick_barcode_input.setFocus()
+
+    def edit_line_quantity(self, line_id, row):
+        first_item = self.lines_table.item(row, 0)
+        line_data = first_item.data(Qt.UserRole + 1) if first_item else None
+        current_qty_str = self.lines_table.item(row, 7).text()
+        try:
+            current_qty = float(current_qty_str.replace(" ", "").replace(",", "."))
+        except ValueError:
+            current_qty = 0.0
+        self._edit_line_quantity_dialog(line_id, current_qty, line_data=line_data)
 
     def delete_session(self, session_id):
         manager = self._manager()

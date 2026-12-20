@@ -53,6 +53,35 @@ class InventoryCountManager:
     def _difference(snapshot_qty, counted_qty) -> Decimal:
         return InventoryCountManager._to_decimal(counted_qty) - InventoryCountManager._to_decimal(snapshot_qty)
 
+    @classmethod
+    def _compute_live_metrics(cls, line: Dict, is_open: bool = True) -> Dict:
+        """
+        Keep Program_Qty_Snapshot intact as the baseline reference, mark Stock_Modified
+        when live stock diverges from snapshot, and for open sessions compute
+        Difference_Qty and Line_Status against live Quantity_Current.
+        NOT_COUNTED and UNKNOWN statuses are always preserved.
+        """
+        if not line:
+            return line
+
+        is_tracked_batch = line.get("Batch_ID") is not None and line.get("Line_Status") != "UNKNOWN"
+        live_raw = line.get("Quantity_Current")
+        snapshot_raw = line.get("Program_Qty_Snapshot")
+
+        if is_tracked_batch and live_raw is not None:
+            live_qty = cls._to_decimal(live_raw)
+            snapshot_qty = cls._to_decimal(snapshot_raw)
+            line["Stock_Modified"] = live_qty != snapshot_qty
+            if is_open:
+                counted_qty = cls._to_decimal(line.get("Counted_Qty"))
+                line["Difference_Qty"] = cls._difference(live_qty, counted_qty)
+                if line.get("Line_Status") != "NOT_COUNTED":
+                    line["Line_Status"] = cls._line_status(live_qty, counted_qty)
+        else:
+            line["Stock_Modified"] = False
+
+        return line
+
     @staticmethod
     def _quantity_to_int(value) -> int:
         return int(InventoryCountManager._to_decimal(value).to_integral_value(rounding=ROUND_HALF_UP))
@@ -471,8 +500,13 @@ class InventoryCountManager:
                         counted_qty = qty_decimal
                     else:
                         counted_qty = self._to_decimal(line["Counted_Qty"]) + qty_decimal
-                    difference = self._difference(line["Program_Qty_Snapshot"], counted_qty)
-                    status = self._line_status(line["Program_Qty_Snapshot"], counted_qty)
+                    reference_qty = (
+                        line["Quantity_Current"]
+                        if line.get("Quantity_Current") is not None
+                        else line["Program_Qty_Snapshot"]
+                    )
+                    difference = self._difference(reference_qty, counted_qty)
+                    status = self._line_status(reference_qty, counted_qty)
                     cursor.execute(
                         """
                         UPDATE Inventory_Count_Lines
@@ -499,6 +533,7 @@ class InventoryCountManager:
                             "Line_Status": status,
                         }
                     )
+                    self._compute_live_metrics(line, is_open=True)
                     return {
                         "success": True,
                         "status": "MATCHED",
@@ -552,7 +587,12 @@ class InventoryCountManager:
         try:
             with self.db.get_db_connection() as conn:
                 cursor = conn.cursor(dictionary=True)
-                return self._fetch_count_lines_by_barcode(cursor, session_id, barcode, location_id=location_id)
+                session = self._fetch_session(cursor, session_id)
+                is_open = bool(session and session.get("Status") in self.OPEN_STATUSES)
+                lines = self._fetch_count_lines_by_barcode(
+                    cursor, session_id, barcode, location_id=location_id
+                )
+                return [self._compute_live_metrics(line, is_open=is_open) for line in lines]
         except mysql.connector.Error as err:
             logging.error(f"Error fetching inventory count lines by barcode: {err}", exc_info=True)
             return []
@@ -571,9 +611,14 @@ class InventoryCountManager:
                 cursor = conn.cursor(dictionary=True)
                 cursor.execute(
                     """
-                    SELECT *
-                    FROM Inventory_Count_Lines
-                    WHERE Line_ID = %s
+                    SELECT
+                        l.*,
+                        b.Quantity_Current,
+                        s.Status AS Session_Status
+                    FROM Inventory_Count_Lines l
+                    LEFT JOIN Inventory_Batches b ON l.Batch_ID = b.Batch_ID
+                    LEFT JOIN Inventory_Count_Sessions s ON l.Session_ID = s.Session_ID
+                    WHERE l.Line_ID = %s
                     """,
                     (line_id,)
                 )
@@ -581,12 +626,18 @@ class InventoryCountManager:
                 if not line:
                     return False
 
+                is_open = line.get("Session_Status") in self.OPEN_STATUSES
                 if line.get("Line_Status") == "UNKNOWN":
                     difference = counted_qty
                     status = "UNKNOWN"
                 else:
-                    difference = self._difference(line["Program_Qty_Snapshot"], counted_qty)
-                    status = self._line_status(line["Program_Qty_Snapshot"], counted_qty)
+                    reference_qty = (
+                        line["Quantity_Current"]
+                        if is_open and line.get("Quantity_Current") is not None
+                        else line["Program_Qty_Snapshot"]
+                    )
+                    difference = self._difference(reference_qty, counted_qty)
+                    status = self._line_status(reference_qty, counted_qty)
 
                 cursor.execute(
                     """
@@ -599,6 +650,7 @@ class InventoryCountManager:
                     (counted_qty, difference, status, line_id)
                 )
                 line.update({"Counted_Qty": counted_qty, "Difference_Qty": difference, "Line_Status": status})
+                self._compute_live_metrics(line, is_open=is_open)
                 return {"success": True, "message": "Counted quantity updated.", "line": line}
 
         except mysql.connector.Error as err:
@@ -661,10 +713,6 @@ class InventoryCountManager:
         clauses = ["l.Session_ID = %s"]
         params = [session_id]
 
-        if status:
-            clauses.append("l.Line_Status = %s")
-            params.append(status)
-
         if search:
             like = f"%{search}%"
             clauses.append(
@@ -687,6 +735,9 @@ class InventoryCountManager:
         try:
             with self.db.get_db_connection() as conn:
                 cursor = conn.cursor(dictionary=True)
+                session = self._fetch_session(cursor, session_id)
+                is_open = bool(session and session.get("Status") in self.OPEN_STATUSES)
+
                 cursor.execute(
                     f"""
                     SELECT
@@ -710,6 +761,7 @@ class InventoryCountManager:
                         b.Status AS Batch_Status,
                         b.Reception_Note,
                         b.Unit_Price_Received,
+                        b.Location_ID,
                         loc.Location_Name
                     FROM Inventory_Count_Lines l
                     LEFT JOIN Inventory_Batches b ON l.Batch_ID = b.Batch_ID
@@ -719,20 +771,26 @@ class InventoryCountManager:
                     LEFT JOIN Automates a ON p.Preferred_Automate_ID = a.Automate_ID
                     LEFT JOIN Locations loc ON b.Location_ID = loc.Location_ID
                     WHERE {" AND ".join(clauses)}
-                    ORDER BY
-                        CASE l.Line_Status
-                            WHEN 'UNKNOWN' THEN 0
-                            WHEN 'SHORT' THEN 1
-                            WHEN 'EXCESS' THEN 2
-                            WHEN 'NOT_COUNTED' THEN 3
-                            ELSE 4
-                        END,
-                        p.Product_Name ASC,
-                        b.Expiry_Date ASC
                     """,
                     tuple(params)
                 )
-                return cursor.fetchall()
+                lines = [self._compute_live_metrics(row, is_open=is_open) for row in cursor.fetchall()]
+
+                if status == "MODIFIED":
+                    lines = [line for line in lines if line.get("Stock_Modified")]
+                elif status:
+                    lines = [line for line in lines if line.get("Line_Status") == status]
+
+                status_order = {"UNKNOWN": 0, "SHORT": 1, "EXCESS": 2, "NOT_COUNTED": 3, "OK": 4}
+                lines.sort(
+                    key=lambda line: (
+                        status_order.get(line.get("Line_Status"), 5),
+                        0 if line.get("Stock_Modified") else 1,
+                        str(line.get("Product_Name") or "").lower(),
+                        str(line.get("Expiry_Date") or ""),
+                    )
+                )
+                return lines
         except mysql.connector.Error as err:
             logging.error(f"Error fetching inventory count lines: {err}", exc_info=True)
             return []
@@ -744,6 +802,7 @@ class InventoryCountManager:
             "EXCESS": 0,
             "NOT_COUNTED": 0,
             "UNKNOWN": 0,
+            "MODIFIED": 0,
             "Total_Lines": 0,
             "Estimated_Variance_Value": Decimal("0"),
         }
@@ -751,34 +810,42 @@ class InventoryCountManager:
         try:
             with self.db.get_db_connection() as conn:
                 cursor = conn.cursor(dictionary=True)
-                cursor.execute(
-                    """
-                    SELECT Line_Status, COUNT(*) AS Count_Value
-                    FROM Inventory_Count_Lines
-                    WHERE Session_ID = %s
-                    GROUP BY Line_Status
-                    """,
-                    (session_id,)
-                )
-                for row in cursor.fetchall():
-                    status = row.get("Line_Status")
-                    count_value = row.get("Count_Value") or 0
-                    if status in summary:
-                        summary[status] = count_value
-                    summary["Total_Lines"] += count_value
+                session = self._fetch_session(cursor, session_id)
+                is_open = bool(session and session.get("Status") in self.OPEN_STATUSES)
 
                 cursor.execute(
                     """
                     SELECT
-                        COALESCE(SUM(ABS(l.Difference_Qty) * b.Unit_Price_Received), 0) AS Variance_Value
+                        l.Line_ID,
+                        l.Batch_ID,
+                        l.Program_Qty_Snapshot,
+                        l.Counted_Qty,
+                        l.Difference_Qty,
+                        l.Line_Status,
+                        b.Quantity_Current,
+                        b.Unit_Price_Received
                     FROM Inventory_Count_Lines l
-                    JOIN Inventory_Batches b ON l.Batch_ID = b.Batch_ID
+                    LEFT JOIN Inventory_Batches b ON l.Batch_ID = b.Batch_ID
                     WHERE l.Session_ID = %s
                     """,
                     (session_id,)
                 )
-                row = cursor.fetchone()
-                summary["Estimated_Variance_Value"] = self._to_decimal(row.get("Variance_Value") if row else 0)
+                variance_value = Decimal("0")
+                for row in cursor.fetchall():
+                    self._compute_live_metrics(row, is_open=is_open)
+                    status = row.get("Line_Status")
+                    if status in summary:
+                        summary[status] += 1
+                    if row.get("Stock_Modified"):
+                        summary["MODIFIED"] += 1
+                    summary["Total_Lines"] += 1
+
+                    if row.get("Batch_ID") is not None and row.get("Unit_Price_Received") is not None:
+                        diff = abs(self._to_decimal(row.get("Difference_Qty")))
+                        unit_price = self._to_decimal(row.get("Unit_Price_Received"))
+                        variance_value += diff * unit_price
+
+                summary["Estimated_Variance_Value"] = variance_value
                 return summary
         except mysql.connector.Error as err:
             logging.error(f"Error building inventory count summary: {err}", exc_info=True)

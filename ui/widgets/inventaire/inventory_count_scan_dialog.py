@@ -433,6 +433,7 @@ class InventoryCountScanDialog(QDialog):
             f"Lot {values.get('Lot_Number', '-')}",
             f"Emplacement {values.get('Location_Name', '-')}",
             f"Programmé {values.get('Program_Qty_Snapshot', '0')}",
+            f"Actuel {values.get('Quantity_Current', '0')}",
             f"Compté {values.get('Counted_Qty', '0')}",
             f"Écart {values.get('Difference_Qty', '0')}",
             f"Statut {values.get('Line_Status', '-')}",
@@ -498,9 +499,9 @@ class InventoryCountScanDialog(QDialog):
         info_label.setWordWrap(True)
         layout.addWidget(info_label)
 
-        table = QTableWidget(len(lines), 7)
+        table = QTableWidget(len(lines), 8)
         table.setHorizontalHeaderLabels(
-            ["Produit", "Emplacement", "Lot", "Expiration", "Programmé", "Compté", "Statut"]
+            ["Produit", "Emplacement", "Lot", "Expiration", "Programmé", "Actuel", "Compté", "Statut"]
         )
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -516,6 +517,7 @@ class InventoryCountScanDialog(QDialog):
                 self._text_value(line, "Lot_Number"),
                 self._text_value(line, "Expiry_Date"),
                 self._quantity_value(line, "Program_Qty_Snapshot"),
+                self._quantity_value(line, "Quantity_Current"),
                 self._quantity_value(line, "Counted_Qty"),
                 self._text_value(line, "Line_Status"),
             ]
@@ -553,9 +555,11 @@ class InventoryCountScanDialog(QDialog):
             return 1
 
         counted = quantity_to_int(line.get("Counted_Qty"))
-        snapshot = quantity_to_int(line.get("Program_Qty_Snapshot"))
+        reference = line.get("Quantity_Current")
+        if reference is None:
+            reference = line.get("Program_Qty_Snapshot")
         if line.get("Line_Status") == "NOT_COUNTED":
-            return max(0, snapshot)
+            return max(0, quantity_to_int(reference))
         return max(0, counted)
 
     def _prepend_scan_row(self, barcode, qty, status, message):
