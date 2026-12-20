@@ -1203,15 +1203,17 @@ class InventoryCountManager:
                     }
 
                 if adjustment_item.get("update_line_snapshot") and adjustment_item.get("line_id"):
+                    resolved_status = self._line_status(current_qty, target_qty)
                     cursor.execute(
                         """
                         UPDATE Inventory_Count_Lines
                         SET Program_Qty_Snapshot = %s,
                             Counted_Qty = %s,
-                            Difference_Qty = %s
+                            Difference_Qty = %s,
+                            Line_Status = %s
                         WHERE Line_ID = %s
                         """,
-                        (current_qty, target_qty, adjustment, adjustment_item["line_id"])
+                        (current_qty, target_qty, adjustment, resolved_status, adjustment_item["line_id"])
                     )
 
                 applied_count += 1
@@ -1349,12 +1351,15 @@ class InventoryCountManager:
 
             quantity_columns = {
                 "Program_Qty_Snapshot",
+                "Quantity_Current",
                 "Counted_Qty",
                 "Difference_Qty",
                 "Qty",
             }
 
             def excel_line_value(column, value):
+                if column == "Quantity_Current" and value is None:
+                    return ""
                 if column in quantity_columns:
                     return self._quantity_to_int(value)
                 return excel_value(value)
@@ -1372,6 +1377,7 @@ class InventoryCountManager:
                         "EXCESS count": summary.get("EXCESS", 0),
                         "NOT_COUNTED count": summary.get("NOT_COUNTED", 0),
                         "UNKNOWN count": summary.get("UNKNOWN", 0),
+                        "MODIFIED count": summary.get("MODIFIED", 0),
                         "estimated variance value": excel_value(summary.get("Estimated_Variance_Value", 0)),
                     }
                 ]
@@ -1384,9 +1390,11 @@ class InventoryCountManager:
                 "Expiry_Date",
                 "Location_Name",
                 "Program_Qty_Snapshot",
+                "Quantity_Current",
                 "Counted_Qty",
                 "Difference_Qty",
                 "Line_Status",
+                "Stock_Modified",
                 "Comment",
             ]
             lines_df = pd.DataFrame(

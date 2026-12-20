@@ -642,7 +642,8 @@ class InventoryCountTab(QWidget):
         self.btn_scan.setEnabled(has_session and is_open)
         self.btn_refresh_snapshot.setEnabled(has_session and is_open)
         self.quick_barcode_input.setEnabled(has_session)
-        self.btn_quick_barcode.setEnabled(has_session)
+        self.btn_quick_barcode.setVisible(self.has_action("act_inventory_scan"))
+        self.btn_quick_barcode.setEnabled(has_session and is_open)
 
     def load_sessions(self):
         manager = self._manager()
@@ -1004,7 +1005,7 @@ class InventoryCountTab(QWidget):
         self.lines_table.selectRow(row)
         
         status = (self.current_session or {}).get("Status")
-        if status not in {"Counting", "Review"}:
+        if status not in {"Counting", "Review"} or not self.has_action("act_inventory_scan"):
             return
             
         first_item = self.lines_table.item(row, 0)
@@ -1182,7 +1183,7 @@ class InventoryCountTab(QWidget):
             self._select_line_in_table(line_id)
 
         session_status = (self.current_session or {}).get("Status")
-        if session_status in {"Counting", "Review"}:
+        if session_status in {"Counting", "Review"} and self.has_action("act_inventory_scan"):
             if target.get("Line_Status") == "NOT_COUNTED" and target.get("Quantity_Current") is not None:
                 default_qty = float(Decimal(str(target.get("Quantity_Current"))))
             else:
