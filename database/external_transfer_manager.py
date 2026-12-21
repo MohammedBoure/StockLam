@@ -864,8 +864,6 @@ class ExternalTransferManager:
                         VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """, (transfer_id, p_id, b_id, new_qty, price, line_total, note))
 
-            grand_total += self._sync_manual_details(cursor, transfer_id, old_manual_dict, manual_items)
-
             # 5. إنهاء وإغلاق المعاملة بنجاح
             grand_total += self._sync_manual_details(cursor, transfer_id, old_manual_dict, manual_items)
 
